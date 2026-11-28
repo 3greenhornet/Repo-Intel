@@ -1,22 +1,26 @@
 # Frontend
 
-## Current state (MVP)
+## Current state
 
-The dashboard served at `GET /` is a **dependency-free single-page app**
-located at `backend/app/static/index.html`. It is mounted by the FastAPI
-application and requires no separate build step, no npm, and no external
-JavaScript.
+The dashboard served at `GET /` is a **dependency-free single-page app** in
+`backend/app/static/` (`index.html`, `app.css`, `app.js`). There is no build
+step, no npm, and no CDN: fonts are system fonts and charts are inline SVG and
+HTML, so it works fully offline. It supports light and dark themes, uses hash
+routing (`#/findings`, `#/risk?file=...`) and has keyboard shortcuts (`/` to ask,
+`r` to reload, `Esc` to close).
 
-It provides:
-- Q&A with live SSE streaming and citation rendering
-- Findings browser with severity and type filters
-- Prioritized recommendations with impact lists
-- Architecture summary (symbol counts, call edges, hub symbols)
-- Repository ingestion and status
-- Contradiction surfacing in answers (FIX-029)
+Pages:
+- **Overview**: health grade, findings by severity and category, top priorities, riskiest files, recent questions, and index details.
+- **Ask**: streamed answers with numbered inline citations that open the cited source, evidence conflicts with excerpts, and a multi-step agent mode.
+- **Findings**: deduplicated across analyzers, with filter, sort, paginate and CSV export. Each finding opens a detail drawer with code, "Ask about this" and "Send to ICE".
+- **Priorities**: findings ranked by severity and blast radius.
+- **Risk**: per-file defect and debt predictions with tree-path attributions.
+- **Architecture**: repo-scoped graph statistics, most-called symbols, and a blast-radius analyzer with an SVG graph.
+- **Health & gaps**: score breakdown, gap list, and architecture-rule violations.
+- **Repositories**: index a path or URL, and re-sync incrementally.
+- **ICE link**: connection and outbox status, outbox replay, investigation context, and next-step advice.
 
-Because it has no external dependencies, it works fully offline and starts
-with the backend — no separate dev server, no CORS configuration.
+The previous console is kept at `/static/legacy.html`.
 
 ## Future: React 18 port
 

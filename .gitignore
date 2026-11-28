@@ -4,6 +4,8 @@ __pycache__/
 data/
 *.db
 *.db-*
+*.sqlite
+*.sqlite3
 .env
 node_modules/
 dist/
@@ -11,18 +13,19 @@ dist/
 backend/models/trained/*.pkl
 # FIX-021: lock artifacts stay tracked; local tooling state does not
 .ruff_cache/
-# Add these to .gitignore before you push
-
 
 # Never push these — local dev artifacts
 venv/
 .venv/
 .vs/
 
-
-.vs/
-venv/
-.venv/
+# Repomix snapshots and codebase dumps
+*repomix*
+*-repomix*
+repomix-output.*
 repointel-full-codebase.md
-repomix-output.xml
+icenov16-repomix.md
+*.repomix*
 
+# Explicitly keep repomix configuration tracked
+!.repomixignore

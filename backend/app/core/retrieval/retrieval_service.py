@@ -16,7 +16,7 @@ import threading
 from app.core.knowledge.graph_builder import BaseGraphStore
 from app.core.knowledge.vector_indexer import VectorIndexer
 from app.core.retrieval.fusion import hybrid_retrieve
-from app.core.retrieval.graph_retriever import graph_search
+from app.core.retrieval.graph_retriever import extract_symbol, graph_search
 from app.core.retrieval.lexical import LexicalIndex
 from app.core.retrieval.reranker import Reranker
 from app.models.evidence import Evidence, RerankedEvidence
@@ -105,13 +105,53 @@ class RetrievalComponent:
             lambda q, k: self.graph_search(repo_id, q, k),
             query, top_k=top_k,
         )
-        reranked = self.reranker.rerank(query, fused, top_k=top_k)
+        fast_path = self._exact_symbol_fast_path(query, fused, top_k=top_k)
+        if fast_path is not None:
+            reranked = fast_path
+        else:
+            reranked = self.reranker.rerank(query, fused, top_k=top_k)
 
         logger.info("step4_complete", extra={"extra_fields": {
             "repo_id": repo_id, "query": query[:80], "fused": len(fused),
             "reranked": len(reranked), "sources": source_counts,
+            "fast_path": fast_path is not None,
         }})
         return RerankedEvidence(
             query=query, evidence=reranked, total_retrieved=len(fused),
             top_k=top_k, timestamp=utc_now(),
         )
+
+    @staticmethod
+    def _exact_symbol_fast_path(
+        query: str,
+        fused: list[Evidence],
+        top_k: int,
+    ) -> list[Evidence] | None:
+        """Skip expensive cross-encoder inference when symbol/graph retrieval is unambiguous."""
+        if not fused or len(fused) == 1:
+            if fused:
+                fused[0].rank = 1
+                fused[0].chunk.metadata["rerank_skipped"] = "single_candidate_fast_path"
+            return fused[:top_k] if fused else None
+        symbol = extract_symbol(query)
+        if not symbol:
+            return None
+        sym_lower = symbol.lower()
+        exact_hits = [
+            e for e in fused
+            if (e.chunk.symbol_name or "").lower() == sym_lower
+        ]
+        if not exact_hits:
+            return None
+        # Only short-circuit if exact symbol hit is already #1 and leads cleanly or result pool fits top_k
+        top = fused[0]
+        second_score = fused[1].score if len(fused) > 1 else 0.0
+        clear_lead = (top.score >= second_score * 1.15) if second_score > 0 else True
+        if (top.chunk.symbol_name or "").lower() == sym_lower and (clear_lead or len(fused) <= top_k):
+            out = fused[:top_k]
+            for i, item in enumerate(out, start=1):
+                item.rank = i
+                item.chunk.metadata.setdefault("retrieval_origin", item.source)
+                item.chunk.metadata["rerank_skipped"] = "exact_symbol_fast_path"
+            return out
+        return None

@@ -14,6 +14,7 @@ fallback by size with 500-token cap; split blocks overlap ~20% (FIX-032).
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from pathlib import Path
 
@@ -372,7 +373,7 @@ def select_faiss_index(num_vectors: int, dimension: int,
 class VectorIndexer:
     """§3.2.4 build_vector_index — orchestrates chunking + embedding + index."""
 
-    def __init__(self) -> None:
+    def __init__(self, cache_db=None) -> None:
         self.settings = get_settings()
         if self.settings.vector_store == "pinecone":
             # FIX-006b: a silent no-op is worse than a clear error.
@@ -380,6 +381,7 @@ class VectorIndexer:
                 "Pinecone backend is not implemented in this release. "
                 "Set VECTOR_STORE=faiss or VECTOR_STORE=numpy.")
         self.engine = EmbeddingEngine()
+        self.cache_db = cache_db
         self.chunks: dict[str, Chunk] = {}
         self.chunks_by_repo: dict[str, list[Chunk]] = {}
         self.indexes: dict[str, BaseVectorIndex] = {}
@@ -407,19 +409,9 @@ class VectorIndexer:
             self.chunks_by_repo[repo_id] = []
             return {"chunks": 0}
 
-        code_texts = [c.content for c in chunks if c.chunk_type == "code"]
-        doc_texts = [c.content for c in chunks if c.chunk_type != "code"]
-        embeddings = np.zeros((len(chunks), self.engine.dimension), dtype=np.float32)
-
         code_idx = [i for i, c in enumerate(chunks) if c.chunk_type == "code"]
         doc_idx = [i for i, c in enumerate(chunks) if c.chunk_type != "code"]
-
-        if code_idx:
-            vecs = self.engine.embed(code_texts, chunk_type="code")
-            embeddings[code_idx] = vecs
-        if doc_idx:
-            vecs = self.engine.embed(doc_texts, chunk_type="doc")
-            embeddings[doc_idx] = vecs
+        embeddings, cache_hits = self._resolve_embeddings(chunks)
 
         for i, chunk in enumerate(chunks):
             chunk.embedding = embeddings[i]
@@ -433,8 +425,77 @@ class VectorIndexer:
             "repo_id": repo_id, "chunks": len(chunks),
             "backend": self.index_backend, "dimension": embeddings.shape[1],
             "code_chunks": len(code_idx), "doc_chunks": len(doc_idx),
+            "embedding_cache_hits": cache_hits,
         }})
-        return {"chunks": len(chunks), "backend": self.index_backend}
+        return {"chunks": len(chunks), "backend": self.index_backend, "cache_hits": cache_hits}
+
+    def _chunk_cache_key(self, chunk: Chunk, dim: int) -> tuple[str, str]:
+        kind = "code" if chunk.chunk_type == "code" else "doc"
+        raw_model = (
+            self.settings.embedding_model_code
+            if kind == "code"
+            else self.settings.embedding_model_doc
+        )
+        content_hash = hashlib.sha256(f"{kind}:{chunk.content}".encode("utf-8", errors="ignore")).hexdigest()
+        model_key = f"{kind}:{raw_model}:{self.engine.backend}:{dim}"
+        return content_hash, model_key
+
+    def _resolve_embeddings(self, chunks: list[Chunk]) -> tuple[np.ndarray, int]:
+        """Resolve embeddings using in-memory vectors, SQLite cache, then batch inference."""
+        dim = self.engine.dimension
+        embeddings = np.zeros((len(chunks), dim), dtype=np.float32)
+        missing: list[int] = []
+        cache_hits = 0
+
+        for i, c in enumerate(chunks):
+            if c.embedding is not None:
+                arr = np.asarray(c.embedding, dtype=np.float32)
+                if arr.shape == (dim,):
+                    embeddings[i] = arr
+                    cache_hits += 1
+                    continue
+            missing.append(i)
+
+        if missing and self.cache_db is not None and hasattr(self.cache_db, "get_cached_embeddings"):
+            by_model: dict[str, list[tuple[int, str]]] = {}
+            for idx in missing:
+                chash, mkey = self._chunk_cache_key(chunks[idx], dim)
+                by_model.setdefault(mkey, []).append((idx, chash))
+            still_missing: list[int] = []
+            for mkey, items in by_model.items():
+                cached_map = self.cache_db.get_cached_embeddings([h for _, h in items], mkey, dim=dim)
+                for idx, chash in items:
+                    vec = cached_map.get(chash)
+                    if vec is not None and len(vec) == dim:
+                        embeddings[idx] = np.asarray(vec, dtype=np.float32)
+                        cache_hits += 1
+                    else:
+                        still_missing.append(idx)
+            missing = still_missing
+
+        new_entries: list[tuple[str, str, int, np.ndarray]] = []
+        miss_code = [i for i in missing if chunks[i].chunk_type == "code"]
+        miss_doc = [i for i in missing if chunks[i].chunk_type != "code"]
+        if miss_code:
+            vecs = self.engine.embed([chunks[i].content for i in miss_code], chunk_type="code")
+            embeddings[miss_code] = vecs
+            for j, idx in enumerate(miss_code):
+                chash, mkey = self._chunk_cache_key(chunks[idx], dim)
+                new_entries.append((chash, mkey, dim, vecs[j]))
+        if miss_doc:
+            vecs = self.engine.embed([chunks[i].content for i in miss_doc], chunk_type="doc")
+            embeddings[miss_doc] = vecs
+            for j, idx in enumerate(miss_doc):
+                chash, mkey = self._chunk_cache_key(chunks[idx], dim)
+                new_entries.append((chash, mkey, dim, vecs[j]))
+
+        if new_entries and self.cache_db is not None and hasattr(self.cache_db, "store_cached_embeddings"):
+            try:
+                self.cache_db.store_cached_embeddings(new_entries)
+            except Exception as exc:
+                logger.debug("chunk embedding cache write skipped: %s", exc)
+
+        return embeddings, cache_hits
 
     def dense_search(self, repo_id: str, query: str, top_k: int = 20) -> list[tuple[Chunk, float]]:
         """§7.2.3 dense search operation."""
@@ -511,16 +572,9 @@ class VectorIndexer:
         if emb_path.exists() and not force_reembed:
             embeddings = np.load(emb_path)
         if embeddings is None or len(embeddings) != len(chunks):
-            # re-embed (persisted embeddings missing/stale)
-            embeddings = np.zeros((len(chunks), self.engine.dimension), dtype=np.float32)
-            code_idx = [i for i, c in enumerate(chunks) if c.chunk_type == "code"]
-            doc_idx = [i for i, c in enumerate(chunks) if c.chunk_type != "code"]
-            if code_idx:
-                embeddings[code_idx] = self.engine.embed(
-                    [chunks[i].content for i in code_idx], chunk_type="code")
-            if doc_idx:
-                embeddings[doc_idx] = self.engine.embed(
-                    [chunks[i].content for i in doc_idx], chunk_type="doc")
+            embeddings, _ = self._resolve_embeddings(chunks)
+        for i, chunk in enumerate(chunks):
+            chunk.embedding = embeddings[i]
         index = self._index_factory()
         index.build(chunks, embeddings)
         self.indexes[repo_id] = index

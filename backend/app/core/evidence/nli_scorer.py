@@ -12,6 +12,7 @@ lock so concurrent first queries cannot load the weights twice.
 """
 from __future__ import annotations
 
+import os
 import threading
 
 from app.models.evidence import Evidence, NLIRelation
@@ -20,6 +21,12 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 MAX_NLI_PAIRS = 50
+# FIX-UI-08: NLI models are trained on natural-language sentence pairs. On code,
+# config or tool output, "contradiction" mostly means "unrelated", which filled
+# answers with meaningless contradiction warnings. Only prose is compared, and a
+# contradiction needs at least this confidence (otherwise it is reported neutral).
+NLI_PROSE_TYPES = frozenset({"doc", "issue", "pr", "commit"})
+NLI_CONTRADICTION_MIN = float(os.environ.get("NLI_CONTRADICTION_MIN", "0.75"))
 NLI_TRUNCATE_CHARS = 512 * 4  # §23.7 truncation
 
 
@@ -51,9 +58,18 @@ class NLIScorer:
                         from transformers import (AutoModelForSequenceClassification,
                                                   AutoTokenizer)
 
-                        self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
-                        self._model = AutoModelForSequenceClassification.from_pretrained(
-                            self.model_name, trust_remote_code=True)
+                        # FIX-UI-07: try the local HF cache first; a cached model
+                        # otherwise still waits on hub HEAD requests (~60 s on a
+                        # slow or offline network) before the first query.
+                        try:
+                            self._tokenizer = AutoTokenizer.from_pretrained(
+                                self.model_name, trust_remote_code=True, local_files_only=True)
+                            self._model = AutoModelForSequenceClassification.from_pretrained(
+                                self.model_name, trust_remote_code=True, local_files_only=True)
+                        except Exception:
+                            self._tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
+                            self._model = AutoModelForSequenceClassification.from_pretrained(
+                                self.model_name, trust_remote_code=True)
                         self._model.eval()
                         self._device = "cuda" if torch.cuda.is_available() else "cpu"
                         self._model.to(self._device)
@@ -84,8 +100,10 @@ class NLIScorer:
 
     def score_nli(self, evidence_list: list[Evidence]) -> list[NLIRelation]:
         """§9.2.3 score_nli with §23.7 pair-limit optimization (FIX-038 batched)."""
-        if len(evidence_list) < 2:
-            return []
+        prose = [e for e in evidence_list
+                 if (getattr(e.chunk, "chunk_type", "") or "").lower() in NLI_PROSE_TYPES]
+        if len(prose) < 2:
+            return []  # nothing NLI can meaningfully compare: skip the model entirely
         try:
             model = self._load()
         except RuntimeError:
@@ -93,12 +111,16 @@ class NLIScorer:
         if not model:
             return []
 
-        top_k = evidence_list[:5]  # §23.7 Strategy 1
+        top_k = prose[:5]  # §23.7 Strategy 1
         pairs: list[tuple[Evidence, Evidence]] = []
-        for i in range(1, len(top_k)):          # top-1 vs all others
-            pairs.append((top_k[0], top_k[i]))
-        for i in range(len(top_k) - 1):         # adjacent pairs
-            pairs.append((top_k[i], top_k[i + 1]))
+        seen: set[frozenset] = set()
+        candidates = [(top_k[0], top_k[i]) for i in range(1, len(top_k))]   # top-1 vs others
+        candidates += [(top_k[i], top_k[i + 1]) for i in range(len(top_k) - 1)]  # adjacent
+        for a, b in candidates:
+            key = frozenset((a.chunk.id, b.chunk.id))
+            if a.chunk.id != b.chunk.id and key not in seen:
+                seen.add(key)
+                pairs.append((a, b))
         pairs = pairs[:MAX_NLI_PAIRS]
         if not pairs:
             return []
@@ -127,6 +149,8 @@ class NLIScorer:
         for (e1, e2), label_idx, conf in zip(pairs, labels, confidences):
             raw = self._id2label.get(label_idx, "neutral")
             label = self._LABEL_MAP.get(raw, raw)
+            if label == "contradiction" and conf < NLI_CONTRADICTION_MIN:
+                label = "neutral"
             relations.append(NLIRelation(
                 evidence_a=e1.chunk.id, evidence_b=e2.chunk.id,
                 relation=label, confidence=float(conf)))

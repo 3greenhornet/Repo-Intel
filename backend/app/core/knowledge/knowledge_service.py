@@ -50,8 +50,8 @@ class Phase1Pipeline:
         self.settings = get_settings()
         self.ingestion = IngestionComponent()
         self.graph_store = get_graph_store()
-        self.vector_indexer = VectorIndexer()
         self.db = db or SQLiteDatabase()
+        self.vector_indexer = VectorIndexer(cache_db=self.db)
         self._repo_paths: dict[str, Path] = {}
         # FIX-014: cross-cutting cache invalidation listeners
         self._invalidation_listeners: list[Callable[[str], None]] = []
@@ -110,6 +110,13 @@ class Phase1Pipeline:
                 repo_path, snapshot.files, code_intelligence=code_intelligence, persist_to_db=False)
             findings += run_sonarqube(repo_path, snapshot.repo_id)
             findings += run_codeql(repo_path, snapshot.repo_id)
+            if __import__("os").environ.get("ENABLE_AUDIT_ANALYSIS", "1") != "0":
+                try:
+                    from app.core.analysis.audit_analyzer import run_audit_analysis
+
+                    findings += run_audit_analysis(repo_path, snapshot.files).findings
+                except Exception as exc:
+                    logger.debug(f"Audit analysis skipped ({exc})")
 
             # Gap analysis (gated — default off)
             if os.environ.get("ENABLE_GAP_ANALYSIS", "0") == "1":
@@ -187,6 +194,45 @@ class Phase1Pipeline:
                     (json.dumps(full_stats), snapshot.repo_id),
                 )
                 self.db.conn.commit()
+
+                # Event hook: Auto-notify ICE of critical findings if autonomy dial >= 6 or AUTO_INGEST_TO_ICE=1
+                if int(os.environ.get("AUTONOMY_LEVEL", "0")) >= 6 or os.environ.get("AUTO_INGEST_TO_ICE", "0") in ("1", "true", "True"):
+                    try:
+                        from app.core.bridge.ice_client import get_ice_client
+                        ice_client = get_ice_client()
+                        critical_findings = [
+                            f for f in findings
+                            if str(getattr(f, "severity", "")).lower() in ("critical", "blocker")
+                        ]
+                        max_push = int(os.environ.get("ICE_AUTO_INGEST_MAX", "10"))
+                        # FIX-ICE-04: findings land in the repo's own ICE case
+                        # ("RepoIntel: <repo_id>", created on first write) instead
+                        # of the non-existent id f"case_{repo_id}" (always 404).
+                        # Events carry no case_id, so ICE does not persist the
+                        # same finding a second time.
+                        for cf in critical_findings[:max_push]:
+                            finding_dict = dict(cf.__dict__) if hasattr(cf, "__dict__") else dict(cf)
+                            finding_dict.setdefault("repo_id", snapshot.repo_id)
+                            ice_client.sync_ingest_finding(
+                                finding=finding_dict, case_id=None, repo_id=snapshot.repo_id)
+                            ice_client.sync_emit_repointel_event(
+                                event_type="FindingDetected",
+                                repo_id=snapshot.repo_id,
+                                file_path=getattr(cf, "file_path", None),
+                                finding_id=getattr(cf, "id", None) or getattr(cf, "rule_id", None),
+                                severity=getattr(cf, "severity", "CRITICAL").upper(),
+                                details={"message": getattr(cf, "message", ""), "rule_id": getattr(cf, "rule_id", "")},
+                            )
+                        ice_client.sync_emit_repointel_event(
+                            event_type="RepositoryFilesChanged",
+                            repo_id=snapshot.repo_id,
+                            details={"files_count": len(snapshot.files), "findings_count": len(findings)},
+                        )
+                        # Replay anything queued while ICE was down (bounded).
+                        if not ice_client.breaker_open and ice_client.outbox.size():
+                            ice_client.flush_outbox(limit=200)
+                    except Exception as exc:
+                        logger.debug("Auto-ingest critical findings to ICE deferred: %s", exc)
             except Exception:
                 try:
                     self.db.conn.execute("ROLLBACK")
@@ -241,6 +287,10 @@ class Phase1Pipeline:
         last_commit = repo["last_indexed_commit"]
         repo_url = repo.get("url") or ""
         delta = self.ingestion.incremental_update(repo_id, last_commit, repo_url=repo_url)
+        if delta.total_changes == 0 and repo_url:
+            candidate_path = self._repo_paths.get(repo_id) or Path(repo_url).resolve()
+            if candidate_path.exists() and not (candidate_path / ".git").exists():
+                delta = self._filesystem_delta(repo_id, candidate_path, last_commit)
         if delta.total_changes == 0:
             return {"repo_id": repo_id, "changes": 0, "status": "up-to-date"}
         self._apply_delta(repo_id, delta)
@@ -251,6 +301,38 @@ class Phase1Pipeline:
             "status": "updated",
         }
 
+    def _filesystem_delta(self, repo_id: str, repo_path: Path, last_commit: str) -> DeltaSnapshot:
+        """Fallback incremental change detection for non-git local directories."""
+        from app.models.repository import FileChange
+
+        if not hasattr(self.db, "get_indexed_file_hashes"):
+            return DeltaSnapshot(repo_id=repo_id, from_commit=last_commit, to_commit=last_commit)
+        stored = self.db.get_indexed_file_hashes(repo_id)
+        current_files = walk_repository(repo_path)
+        current_by_path = {f.path: f for f in current_files}
+        added: list[FileChange] = []
+        modified: list[FileChange] = []
+        deleted: list[FileChange] = []
+        for path, rec in current_by_path.items():
+            if path not in stored:
+                added.append(FileChange(path=path, status="A"))
+            else:
+                old_hash, old_size = stored[path]
+                hash_changed = bool(old_hash) and not old_hash.startswith("ast:") and old_hash != rec.content_hash
+                if int(old_size) != int(rec.size_bytes) or hash_changed:
+                    modified.append(FileChange(path=path, status="M"))
+        for old_path in stored:
+            if old_path not in current_by_path:
+                deleted.append(FileChange(path=old_path, status="D"))
+        return DeltaSnapshot(
+            repo_id=repo_id,
+            added=added,
+            modified=modified,
+            deleted=deleted,
+            from_commit=last_commit,
+            to_commit=last_commit,
+        )
+
     def _apply_delta(self, repo_id: str, delta: DeltaSnapshot) -> None:
         """Merge-delta semantics (FIX-012): keep existing chunks, replace
         changed files' chunks, drop deleted files' chunks — never wipe the
@@ -258,6 +340,9 @@ class Phase1Pipeline:
         repo_path = self._repo_paths.get(repo_id) or self.ingestion.repo_path_for(repo_id)
         if repo_path is None:
             raise RuntimeError(f"Cannot apply delta for {repo_id}: repo path unknown")
+
+        if repo_id not in self.vector_indexer.chunks_by_repo:
+            self.restore_knowledge(repo_id)
 
         # Step 1: which file paths are touched / deleted by the delta
         # Etch Detail 3: filter out files whose AST fingerprint has not changed
@@ -282,7 +367,7 @@ class Phase1Pipeline:
         asts = parse_code_files(repo_path, touched_files)
         code_intelligence = extract_code_intelligence(asts)
         findings = run_builtin_analysis(repo_path, touched_files, code_intelligence)
-        findings += run_semgrep_scan(repo_path)
+        findings += run_semgrep_scan(repo_path, files=sorted(touched_paths))
 
         # Step 4: MERGE with existing chunks — do not replace the index
         existing_chunks = list(self.vector_indexer.chunks_by_repo.get(repo_id, []))
@@ -317,9 +402,13 @@ class Phase1Pipeline:
             self.vector_indexer.indexes.pop(repo_id, None)
             self.vector_indexer.chunks_by_repo[repo_id] = []
 
-        # Step 6: findings — delete only findings for touched/deleted files
+        # Step 6: findings + file index — delete only rows for touched/deleted files
         self.db.delete_findings_by_files(repo_id, sorted(touched_paths | deleted_paths))
         self.db.insert_findings_batch(repo_id, findings)
+        if deleted_paths and hasattr(self.db, "delete_files_by_paths"):
+            self.db.delete_files_by_paths(repo_id, sorted(deleted_paths))
+        if touched_files and hasattr(self.db, "upsert_files"):
+            self.db.upsert_files(repo_id, touched_files)
 
         # Step 7: update the last indexed commit
         self.db.conn.execute(
@@ -352,6 +441,69 @@ class Phase1Pipeline:
                 self.graph_store.persist(path)
             except Exception:
                 pass
+
+    def delete_repository(self, repo_id: str, delete_files: bool = False) -> dict:
+        """Remove a repository and everything derived from it (FIX-UI-12):
+        relational rows, graph nodes/edges, vector index, graph snapshot and
+        in-memory caches. With delete_files=True the checked-out source is
+        removed too, but ONLY when it is a clone under <data_dir>/repos and no
+        other registered repository points at the same folder. A user's own
+        local folder is never deleted."""
+        import shutil
+
+        record = self.db.get_repository(repo_id)
+        if record is None:
+            raise ValueError(f"Repository {repo_id} not found")
+        report: dict = {"repo_id": repo_id, "name": record.get("name")}
+
+        def _resolve(url: str):
+            if not url:
+                return None
+            for cand in (Path(url), self.settings.data_dir.parent / url, self.settings.data_dir / url):
+                try:
+                    if cand.exists():
+                        return cand.resolve()
+                except OSError:
+                    continue
+            return None
+
+        src = _resolve(record.get("url") or "")  # before the row disappears
+
+        if hasattr(self.graph_store, "purge_repo"):
+            report["graph"] = self.graph_store.purge_repo(repo_id)
+        elif hasattr(self.graph_store, "clear_repo"):
+            self.graph_store.clear_repo(repo_id)
+        report["rows"] = self.db.delete_repository(repo_id)
+
+        removed_files = []
+        self.vector_indexer.indexes.pop(repo_id, None)
+        faiss_dir = self.settings.faiss_dir
+        for name in (f"{repo_id}.index.npy", f"{repo_id}_chunks.json",
+                     f"{repo_id}_manifest.json", f"{repo_id}.faiss"):
+            p = faiss_dir / name
+            if p.exists():
+                p.unlink()
+                removed_files.append(str(p))
+        snap = self.settings.data_dir / f"{repo_id}.graph.pkl"
+        if snap.exists():
+            snap.unlink()
+            removed_files.append(str(snap))
+        report["index_files_removed"] = removed_files
+        self._repo_paths.pop(repo_id, None)
+
+        report["source_deleted"] = False
+        if delete_files and src is not None:
+            clones = (self.settings.data_dir / "repos").resolve()
+            shared = any(_resolve(r.get("url") or "") == src
+                         for r in self.db.list_repositories() if r.get("id") != repo_id)
+            if src.is_relative_to(clones) and src != clones and not shared:
+                shutil.rmtree(src, ignore_errors=True)
+                report["source_deleted"] = True
+            else:
+                report["source_kept_reason"] = (
+                    "shared with another registered repository" if shared
+                    else "not a clone under data/repos (your own folders are never deleted)")
+        return report
 
     def restore_knowledge(self, repo_id: str) -> bool:
         """Reload persisted knowledge base (vector + graph) for a repo."""

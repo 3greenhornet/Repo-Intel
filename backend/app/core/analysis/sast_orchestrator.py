@@ -131,7 +131,8 @@ class SASTOrchestrator:
                 sev_map = {"ERROR": "critical", "WARNING": "major", "INFO": "minor"}
                 severity = sev_map.get(sev_raw, "major")
 
-                rule_id = r.get("check_id", "semgrep/security")
+                from app.core.analysis.semgrep_runner import normalize_semgrep_rule_id
+                rule_id = normalize_semgrep_rule_id(r.get("check_id"))
                 message = extra.get("message", "Semgrep security finding")
                 line_start = r.get("start", {}).get("line", 1)
                 line_end = r.get("end", {}).get("line", line_start)

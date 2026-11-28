@@ -20,6 +20,18 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+def normalize_semgrep_rule_id(check_id: str | None) -> str:
+    """FIX-UI-03: Semgrep prefixes rules from a local config file with the
+    config's dotted *filesystem path* (e.g. 'C.claude.env.<...>.config.semgrep.
+    security-hardcoded-secret'). That leaked local paths into findings and made
+    the same rule look different on every machine. Keep only the rule name."""
+    if not check_id:
+        return "semgrep/finding"
+    if check_id.startswith(("semgrep/", "repointel:")):
+        return check_id
+    return "semgrep/" + check_id.rsplit(".", 1)[-1]
+
+
 def is_semgrep_available() -> bool:
     """Check if semgrep binary is on PATH."""
     return shutil.which("semgrep") is not None
@@ -30,6 +42,7 @@ def run_semgrep_scan(
     config: str | None = None,
     offline: bool = True,
     timeout: int = 120,
+    files: list[str] | None = None,
 ) -> list[Finding]:
     """Execute Semgrep scan in offline-safe mode and return standard Findings."""
     if not is_semgrep_available():
@@ -37,6 +50,15 @@ def run_semgrep_scan(
         return []
 
     repo_path = Path(repo_path)
+    if files is not None:
+        targets = [
+            str(repo_path / f) for f in files
+            if (repo_path / f).is_file()
+        ]
+        if not targets:
+            return []
+    else:
+        targets = [str(repo_path)]
     env = os.environ.copy()
     if offline or os.getenv("SEMGREP_OFFLINE", "1") == "1":
         env["SEMGREP_OFFLINE"] = "1"
@@ -66,7 +88,7 @@ def run_semgrep_scan(
         "--quiet",
         "--disable-version-check",
         "--no-git-ignore",
-        str(repo_path),
+        *targets,
     ]
 
     try:
@@ -97,7 +119,7 @@ def run_semgrep_scan(
             sev_map = {"ERROR": "critical", "WARNING": "major", "INFO": "minor"}
             severity = sev_map.get(severity_raw, "major")
 
-            rule_id = r.get("check_id", "semgrep")
+            rule_id = normalize_semgrep_rule_id(r.get("check_id"))
             message = extra.get("message", "Semgrep security finding")
             line_start = r.get("start", {}).get("line", 1)
             line_end = r.get("end", {}).get("line", line_start)

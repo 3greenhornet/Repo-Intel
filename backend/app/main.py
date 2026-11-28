@@ -17,8 +17,10 @@ Endpoints:
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import hashlib
 import hmac
+import os
 import threading
 import time
 import uuid
@@ -71,13 +73,58 @@ except Exception:
     OTEL_AVAILABLE = False
 
 # ------------------------------------------------------------------------- app state
+@asynccontextmanager
+async def _lifespan(_app):
+    _warm_models()  # defined below; resolved at startup
+    yield
+
+
 app = FastAPI(
+    lifespan=_lifespan,
     title="RepoIntel AI",
     version="1.0.0",
     description="LLM-powered repository intelligence platform (implementation of the "
                 "RepoIntel AI specification)",
 )
 _rate_limiter = None
+
+
+def _warm_models() -> None:
+    """FIX-UI-07: build the pipelines and load the NLI model in a background
+    thread at startup, so the first user query does not pay the model load.
+    Disable with REPOINTEL_WARMUP=0 (tests, CLI)."""
+    if os.environ.get("REPOINTEL_WARMUP", "1") in ("0", "false", "False"):
+        return
+
+    def _warm() -> None:
+        log = get_logger(__name__)
+        t0 = time.monotonic()
+        try:
+            _, phase2 = get_pipelines()
+        except Exception as exc:
+            log.warning(f"warm-up: pipelines unavailable ({exc})")
+            return
+        # Each step is independent and best effort: LLM client (LiteLLM import
+        # takes ~30 s cold), reranker (ONNX load), NLI model.
+        steps = (
+            ("llm", lambda: phase2.llm._get_provider()),
+            ("reranker", lambda: __import__(
+                "app.core.retrieval.reranker", fromlist=["_get_shared_flashrank"])._get_shared_flashrank()),
+            ("nli", lambda: phase2.nli._load()),
+        )
+        for name, fn in steps:
+            try:
+                fn()
+            except Exception as exc:
+                log.warning(f"warm-up: {name} skipped ({exc})")
+        log.info(f"warm-up complete in {time.monotonic() - t0:.1f}s")
+
+    threading.Thread(target=_warm, name="repointel-warmup", daemon=True).start()
+# Trusted callers that skip the limiter, e.g. a co-located ICE instance
+# (RATE_LIMIT_EXEMPT_IPS=127.0.0.1). Empty by default: everyone is limited.
+_RATE_LIMIT_EXEMPT = {
+    ip.strip() for ip in os.environ.get("RATE_LIMIT_EXEMPT_IPS", "").split(",") if ip.strip()
+}
 
 
 def _get_rate_limiter():
@@ -106,7 +153,12 @@ async def rate_limit_middleware(request: Request, call_next):
     """§24.1 — skip health checks, bucket per API key or client IP."""
     if request.url.path in ("/api/v1/health", "/metrics", "/"):
         return await call_next(request)
-    user = request.headers.get("x-api-key") or (request.client.host if request.client else "anon")
+    # FIX-ICE-05: bucket by client address only. The x-api-key header was used
+    # as the bucket key without any validation, so a client could bypass the
+    # limit by sending a fresh random value on every request.
+    user = request.client.host if request.client else "anon"
+    if user in _RATE_LIMIT_EXEMPT:
+        return await call_next(request)
     limiter = _get_rate_limiter()
     if not limiter.is_allowed(user):
         return JSONResponse(
@@ -121,6 +173,16 @@ async def rate_limit_middleware(request: Request, call_next):
         except Exception:
             pass
     return await call_next(request)
+
+
+@app.middleware("http")
+async def static_revalidate_middleware(request: Request, call_next):
+    """Dashboard assets: allow caching but always revalidate (ETag) so a new
+    app.js/app.css is picked up on the next load."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.middleware("http")
@@ -235,6 +297,33 @@ class IngestRequestDTO(BaseModel):
     include_patterns: list[str] = Field(default_factory=list)
     exclude_patterns: list[str] = Field(default_factory=list)
     fetch_github_data: bool = False
+    # FIX-UI-15: run as a background job (202 + job id) instead of holding the
+    # HTTP request open for the whole build.
+    background: bool = False
+
+
+# Background ingestion jobs (in-process; one build at a time).
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+_build_lock = threading.Lock()
+
+
+def _run_ingest_job(job_id: str, dto: "IngestRequestDTO") -> None:
+    job = _jobs[job_id]
+    with _build_lock:  # Phase 1 writes are not designed to run concurrently
+        job.update(status="running", started_at=time.time())
+        try:
+            phase1, phase2 = get_pipelines()
+            report = phase1.build_knowledge(
+                dto.repo_url, dto.branch, dto.include_patterns or None,
+                dto.exclude_patterns or None, dto.fetch_github_data)
+            if hasattr(phase2, "invalidate_repo") and report.get("repo_id"):
+                phase2.invalidate_repo(report["repo_id"])
+            job.update(status="succeeded", repo_id=report.get("repo_id"), report=report)
+        except Exception as exc:
+            job.update(status="failed", error=str(exc)[:500])
+        finally:
+            job["finished_at"] = time.time()
 
 
 # --------------------------------------------------------------------------- endpoints
@@ -336,17 +425,18 @@ async def query_stream(dto: QueryRequestDTO, user: dict = Depends(require_auth))
             # Step 3: final metadata (citations per §10.3.2 + contradictions FIX-029)
             from app.core.reasoning.output_generator import extract_citations
 
+            from app.core.reasoning.query_pipeline import _describe_contradictions
+
             citations = extract_citations(answer, selected)
-            contradictions = [
-                {"evidence_a": r.evidence_a, "evidence_b": r.evidence_b,
-                 "confidence": round(r.confidence, 3)}
-                for r in nli_relations if r.relation == "contradiction"
-            ]
+            contradictions = _describe_contradictions(
+                [r for r in nli_relations if r.relation == "contradiction"], selected)
             yield "data: " + _json.dumps({
                 "done": True, "citations": [
-                    {"source_file": c.source_file, "line_start": c.line_start,
-                     "line_end": c.line_end, "snippet": c.snippet}
+                    {"evidence_id": c.evidence_id, "evidence_number": c.evidence_number,
+                     "source_file": c.source_file, "line_start": c.line_start,
+                     "line_end": c.line_end, "snippet": c.snippet, "chunk_type": c.chunk_type}
                     for c in citations],
+                "evidence_count": len(selected),
                 "iterations": exploration.iterations,
                 "contradictions": contradictions,
             }) + "\n\n"
@@ -381,6 +471,17 @@ async def query_investigate(dto: InvestigateRequestDTO, user: dict = Depends(req
 @app.post("/api/v1/ingest")
 async def ingest(dto: IngestRequestDTO, user: dict = Depends(require_auth)):
     """Trigger Phase 1 ingestion (§4). Runs in a worker thread."""
+    if dto.background:
+        job_id = uuid.uuid4().hex[:12]
+        with _jobs_lock:
+            # keep the registry bounded
+            for old in sorted(_jobs, key=lambda k: _jobs[k]["created_at"])[:-50]:
+                _jobs.pop(old, None)
+            _jobs[job_id] = {"job_id": job_id, "kind": "ingest", "repo_url": dto.repo_url,
+                             "status": "queued", "created_at": time.time()}
+        threading.Thread(target=_run_ingest_job, args=(job_id, dto), daemon=True,
+                         name=f"ingest-{job_id}").start()
+        return JSONResponse(status_code=202, content=_jobs[job_id])
     phase1, _ = get_pipelines()
     try:
         report = await asyncio.to_thread(
@@ -392,6 +493,25 @@ async def ingest(dto: IngestRequestDTO, user: dict = Depends(require_auth)):
         return report
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Ingestion failed: {exc}")
+
+
+@app.get("/api/v1/jobs")
+async def list_jobs():
+    """Recent background jobs, newest first."""
+    with _jobs_lock:
+        jobs = sorted(_jobs.values(), key=lambda j: -j["created_at"])
+    return {"jobs": [{k: v for k, v in j.items() if k != "report"} for j in jobs]}
+
+
+@app.get("/api/v1/jobs/{job_id}")
+async def get_job(job_id: str):
+    job = _jobs.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    out = dict(job)
+    if out.get("started_at"):
+        out["elapsed_seconds"] = round((out.get("finished_at") or time.time()) - out["started_at"], 1)
+    return out
 
 
 @app.post("/api/v1/ingest/update/{repo_id}")
@@ -406,14 +526,101 @@ async def ingest_update(repo_id: str, user: dict = Depends(require_auth)):
         raise HTTPException(status_code=400, detail=f"Update failed: {exc}")
 
 
+_SEVERITY_RANK = {"blocker": 5, "critical": 4, "major": 3, "minor": 2, "info": 1}
+
+
+def _normalize_finding(row: dict) -> dict:
+    """Read-side cleanup for rows stored before FIX-UI-03 (path-prefixed
+    Semgrep rule ids)."""
+    if row.get("tool") == "semgrep":
+        from app.core.analysis.semgrep_runner import normalize_semgrep_rule_id
+        row = {**row, "rule_id": normalize_semgrep_rule_id(row.get("rule_id"))}
+    return row
+
+
+def finding_fingerprint(row: dict) -> str:
+    """Stable identity for triage across re-indexing: rule + file + line."""
+    from app.core.analysis.semgrep_runner import normalize_semgrep_rule_id
+
+    rule = row.get("rule_id") or ""
+    if row.get("tool") == "semgrep":
+        rule = normalize_semgrep_rule_id(rule)
+    return f"{rule}|{row.get('file_path') or ''}|{row.get('line_start') or 0}"
+
+
+def _apply_triage(phase1, repo_id: str, rows: list[dict], include_dismissed: bool) -> list[dict]:
+    triage = phase1.db.get_triage(repo_id) if hasattr(phase1.db, "get_triage") else {}
+    out = []
+    for r in rows:
+        fps = [finding_fingerprint(r)] + [finding_fingerprint({**r, **s}) for s in r.get("reported_by", [])]
+        t = next((triage[fp] for fp in fps if fp in triage), None)
+        r = {**r, "fingerprint": fps[0], "triage": t}
+        if t and t["status"] != "open" and not include_dismissed:
+            continue
+        out.append(r)
+    return out
+
+
+def _dedupe_findings(rows: list[dict]) -> list[dict]:
+    """FIX-UI-04: Semgrep and the built-in analyzer often report the same
+    issue (same file, line and finding type). Collapse them into one row that
+    keeps the highest severity and lists every tool/rule in `reported_by`."""
+    groups: dict[tuple, dict] = {}
+    order: list[tuple] = []
+    for r in rows:
+        key = (r.get("file_path"), r.get("line_start"), r.get("finding_type"))
+        cur = groups.get(key)
+        src = {"tool": r.get("tool"), "rule_id": r.get("rule_id"), "id": r.get("id")}
+        if cur is not None and any(s["tool"] == src["tool"] for s in cur["reported_by"]):
+            # Same analyzer, different rule at the same spot: a distinct finding.
+            key = key + (src["tool"], src["rule_id"])
+            cur = groups.get(key)
+        if cur is None:
+            groups[key] = {**r, "reported_by": [src]}
+            order.append(key)
+            continue
+        cur["reported_by"].append(src)
+        if _SEVERITY_RANK.get(r.get("severity") or "info", 0) > _SEVERITY_RANK.get(cur.get("severity") or "info", 0):
+            keep = cur["reported_by"]
+            groups[key] = {**r, "reported_by": keep}
+    return [groups[k] for k in order]
+
+
 @app.get("/api/v1/findings/{repo_id}")
 def findings(repo_id: str, severity: str | None = None,
-             finding_type: str | None = None, limit: int = 200):
-    """§10.3.2 GET /api/v1/findings/{repo_id}."""
+             finding_type: str | None = None, limit: int = 200, dedupe: bool = False,
+             include_dismissed: bool = True):
+    """§10.3.2 GET /api/v1/findings/{repo_id}.
+
+    dedupe=true merges cross-tool duplicates (see _dedupe_findings). Every row
+    carries `fingerprint` and `triage` (null, or {status, reason}); pass
+    include_dismissed=false to hide dismissed / accepted-risk findings."""
     phase1, _ = get_pipelines()
     rows = phase1.db.get_findings(repo_id, severity=severity,
-                                  finding_type=finding_type, limit=limit)
+                                  finding_type=finding_type, limit=max(1, min(limit, 5000)))
+    rows = [_normalize_finding(r) for r in rows]
+    if dedupe:
+        rows = _dedupe_findings(rows)
+    rows = _apply_triage(phase1, repo_id, rows, include_dismissed)
     return {"findings": rows, "total": len(rows)}
+
+
+class TriageRequest(BaseModel):
+    fingerprint: str = Field(..., min_length=1, max_length=1000)
+    status: str = Field(..., pattern="^(dismissed|accepted_risk|open)$")
+    reason: str = Field("", max_length=500)
+
+
+@app.put("/api/v1/repos/{repo_id}/triage")
+async def set_finding_triage(repo_id: str, req: TriageRequest, user: dict = Depends(require_auth)):
+    """Dismiss a false positive, accept a risk, or re-open a finding. Persists
+    across re-indexing; dismissed/accepted findings leave the health score."""
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    if not hasattr(phase1.db, "set_triage"):
+        raise HTTPException(status_code=501, detail="Not supported by this relational store")
+    return await asyncio.to_thread(phase1.db.set_triage, repo_id, req.fingerprint, req.status, req.reason)
 
 
 @app.get("/api/v1/findings/{repo_id}/recommendations")
@@ -421,7 +628,10 @@ def recommendations(repo_id: str, limit: int = 10):
     """§11.2 explainable recommendations for top findings."""
     phase1, phase2 = get_pipelines()
     phase1.restore_knowledge(repo_id)
-    rows = phase1.db.get_findings(repo_id, limit=limit)
+    # FIX-UI-05: rank ALL (deduplicated) findings by priority, then cut to
+    # `limit`; previously only the first `limit` rows in DB order were ranked.
+    rows = _apply_triage(phase1, repo_id, _dedupe_findings(
+        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=5000)]), include_dismissed=False)
     if not rows:
         return {"recommendations": []}
 
@@ -429,24 +639,28 @@ def recommendations(repo_id: str, limit: int = 10):
 
     graph = phase1.graph_store
     recs = []
-    for r in rows[:limit]:
+    impact_cache: dict[str, list] = {}
+    for r in rows:
         finding = Finding(
             id=r["id"], tool=r["tool"], rule_id=r["rule_id"] or "",
             message=r["message"], severity=r["severity"] or "info",
             finding_type=r["finding_type"], file_path=r["file_path"],
             line_start=r["line_start"] or 0, line_end=r["line_end"] or 0)
         symbol_name = extract_symbol(r["message"]) or ""
-        impact = graph.get_impact_analysis(repo_id, symbol_name) if symbol_name else []
+        if symbol_name and symbol_name not in impact_cache:
+            impact_cache[symbol_name] = graph.get_impact_analysis(repo_id, symbol_name)
+        impact = impact_cache.get(symbol_name, []) if symbol_name else []
         impact_list = [i.get("node_id", "") for i in impact][:10] or [r["file_path"]]
         recs.append({
             "finding_id": finding.id, "severity": finding.severity,
             "rule": finding.rule_id, "file": finding.file_path,
             "lines": f"{finding.line_start}-{finding.line_end}",
             "impact": impact_list, "priority": compute_priority(finding, impact_list),
-            "message": finding.message,
+            "message": finding.message, "finding_type": finding.finding_type,
+            "reported_by": [s.get("tool") for s in r.get("reported_by", [])],
         })
-    recs.sort(key=lambda x: -x["priority"])
-    return {"recommendations": recs, "total": len(recs)}
+    recs.sort(key=lambda x: (-x["priority"], x["file"] or "", x["lines"]))
+    return {"recommendations": recs[:max(1, limit)], "total": len(recs)}
 
 
 @app.get("/api/v1/findings/{repo_id}/predictions/explain")
@@ -490,9 +704,13 @@ def explain_quality_prediction(repo_id: str, file_path: str):
 async def list_repos():
     """Indexed repositories with stats."""
     phase1, _ = get_pipelines()
+    from app.db.sqlite_store import repo_display_name
+
     repos = phase1.db.list_repositories()
     for repo in repos:
         repo.pop("stats", None)
+        # Rows indexed before FIX-UI-02 stored the full Windows path as name.
+        repo["name"] = repo_display_name(repo.get("name") or repo.get("url") or "", repo.get("id", ""))
     return {"repositories": repos, "total": len(repos)}
 
 
@@ -502,6 +720,8 @@ async def repo_detail(repo_id: str):
     repo = phase1.db.get_repository(repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found")
+    from app.db.sqlite_store import repo_display_name
+    repo["name"] = repo_display_name(repo.get("name") or repo.get("url") or "", repo_id)
     stats = {}
     import json as _json
 
@@ -523,6 +743,21 @@ async def repo_detail(repo_id: str):
     qstats = phase1.db.query_stats()
     return {**repo, "stats": stats, "findings_by_severity": by_severity,
             "queries": qstats}
+
+
+@app.delete("/api/v1/repos/{repo_id}")
+async def delete_repo(repo_id: str, delete_files: bool = False, user: dict = Depends(require_auth)):
+    """Remove an indexed repository and all derived data (findings, graph,
+    vectors, query history). delete_files=true also removes a clone under
+    data/repos when nothing else uses it; local folders are never deleted."""
+    phase1, phase2 = get_pipelines()
+    try:
+        report = await asyncio.to_thread(phase1.delete_repository, repo_id, delete_files)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    if hasattr(phase2, "invalidate_repo"):
+        phase2.invalidate_repo(repo_id)
+    return report
 
 
 @app.get("/api/v1/repos/{repo_id}/gaps")
@@ -548,6 +783,26 @@ async def get_gaps(repo_id: str):
     }
 
 
+@app.get("/api/v1/repos/{repo_id}/audit")
+async def get_repo_audit(repo_id: str):
+    """Run structural standards, lifecycle, UI-API contract, auth, and stub audit."""
+    phase1, _ = get_pipelines()
+    rec = phase1.db.get_repository(repo_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    repo_path = phase1._repo_paths.get(repo_id) or phase1.ingestion.repo_path_for(repo_id)
+    if (repo_path is None or not Path(repo_path).exists()) and rec.get("url"):
+        cand = Path(rec["url"]).resolve()
+        if cand.exists():
+            repo_path = cand
+    if repo_path is None or not Path(repo_path).exists():
+        raise HTTPException(status_code=404, detail="Repository working tree is not available locally")
+    from app.core.analysis.audit_analyzer import run_audit_analysis
+
+    report = await asyncio.to_thread(run_audit_analysis, repo_path)
+    return {"repo_id": repo_id, **report.to_dict()}
+
+
 @app.get("/api/v1/repos/{repo_id}/health-score")
 async def get_health_score(repo_id: str):
     """Aggregate codebase health score from findings."""
@@ -555,7 +810,8 @@ async def get_health_score(repo_id: str):
     repo = phase1.db.get_repository(repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found")
-    findings = phase1.db.get_findings(repo_id, limit=10000)
+    findings = _apply_triage(phase1, repo_id, _dedupe_findings(
+        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=10000)]), include_dismissed=False)
     by_sev: dict[str, int] = {}
     by_type: dict[str, int] = {}
     for f in findings:
@@ -570,15 +826,233 @@ async def get_health_score(repo_id: str):
         + by_sev.get("major", 0) * 1
         + by_sev.get("minor", 0) * 0.1
     )
-    score = max(0, round(100 - penalty, 1))
+    # FIX-UI-17: penalty per 1,000 lines of code, so a large codebase is not
+    # graded F merely for being large (repos under 1 KLOC score as before).
+    loc = phase1.db.code_loc(repo_id) if hasattr(phase1.db, "code_loc") else 0
+    kloc = max(1.0, loc / 1000.0)
+    density = penalty / kloc
+    score = max(0, round(100 - density, 1))
     return {
         "repo_id": repo_id,
         "health_score": score,
-        "grade": "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D",
+        "penalty": round(penalty, 1),
+        "lines_of_code": loc,
+        "penalty_per_kloc": round(density, 2),
+        "grade": ("A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60
+                  else "D" if score >= 40 else "F"),
         "by_severity": by_sev,
         "by_type": by_type,
         "total_findings": len(findings),
     }
+
+
+@app.get("/api/v1/search/{repo_id}")
+async def search_repo(repo_id: str, q: str, k: int = 10, chunk_type: str | None = None):
+    """Hybrid retrieval only (BM25 + dense + graph -> RRF -> rerank), no LLM.
+
+    Cheap enough for other tools (e.g. ICE's goal-maturity check) to call on
+    demand instead of running a full /query answer."""
+    if not q or len(q) > 500:
+        raise HTTPException(status_code=422, detail="q must be 1-500 characters")
+    phase1, phase2 = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    phase1.restore_knowledge(repo_id)
+    k = max(1, min(k, 50))
+    step4 = await asyncio.to_thread(phase2._run_step4, repo_id, q, k)
+    hits = []
+    for e in step4.evidence:
+        ch = e.chunk
+        if chunk_type and ch.chunk_type != chunk_type:
+            continue
+        hits.append({
+            "file_path": ch.file_path, "start_line": ch.start_line, "end_line": ch.end_line,
+            "chunk_type": ch.chunk_type, "symbol_id": ch.symbol_id, "symbol_name": ch.symbol_name,
+            "score": round(float(e.score or 0.0), 4), "source": e.source,
+            "snippet": " ".join((ch.content or "").split())[:240],
+        })
+    return {"repo_id": repo_id, "query": q, "results": hits, "total": len(hits)}
+
+
+# --------------------------------------------------------------------- Improvement Lab
+_lab = None
+
+
+def _get_lab():
+    global _lab
+    if os.environ.get("LAB_ENABLED", "1") in ("0", "false", "False"):
+        raise HTTPException(status_code=403, detail="Improvement Lab is disabled (LAB_ENABLED=0)")
+    if _lab is None:
+        from app.config import get_settings
+        from app.core.lab.lab import ImprovementLab
+
+        _lab = ImprovementLab(get_settings().data_dir)
+    return _lab
+
+
+def _lab_call(fn, *args, **kw):
+    from app.core.lab.lab import LabError
+
+    try:
+        return fn(*args, **kw)
+    except LabError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+class LabProposalRequest(BaseModel):
+    repo_id: str
+    instruction: str = Field(..., min_length=10, max_length=4000)
+    files: list[str] = Field(default_factory=list, max_length=8)
+    engine: str = "litellm"
+    test_command: str | None = Field(None, max_length=500)
+    test_cwd: str | None = Field(None, max_length=200)
+    context: str = Field("", max_length=4000)
+    max_removed_ratio: float = Field(0.35, ge=0.05, le=1.0)
+    allow_new_files: bool = False
+
+
+def _enforce_lab_local_safety(request: Request) -> None:
+    """Block remote Lab mutations when REQUIRE_AUTH=0."""
+    from app.config import get_settings
+
+    if get_settings().require_auth:
+        return
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost", "testclient", ""):
+        raise HTTPException(
+            status_code=403,
+            detail="Improvement Lab writes require REQUIRE_AUTH=1 when called from non-loopback hosts",
+        )
+
+
+@app.get("/api/v1/lab/status")
+async def lab_status():
+    """Engines available to the lab and the folder it may write to."""
+    from app.core.lab import engines
+    from app.core.lab.lab import allowed_root
+
+    _get_lab()
+    try:
+        chain = engines._chain()
+    except Exception as exc:
+        chain = [f"unavailable: {exc}"]
+    return {"enabled": True, "allowed_root": str(allowed_root()),
+            "engines": {"litellm": {"models": chain}, "aider": {"path": engines.aider_bin()}}}
+
+
+@app.get("/api/v1/lab/proposals")
+async def lab_list():
+    return {"proposals": await asyncio.to_thread(_get_lab().list)}
+
+
+@app.post("/api/v1/lab/proposals", status_code=202)
+async def lab_create(req: LabProposalRequest, request: Request, user: dict = Depends(require_auth)):
+    """Start a proposal: snapshot -> baseline tests -> LLM edit -> guards + tests.
+    Nothing in the repository changes until /apply is called."""
+    _enforce_lab_local_safety(request)
+    phase1, _ = get_pipelines()
+    rec = phase1.db.get_repository(req.repo_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    url = rec.get("url") or ""
+    path = None
+    for cand in (Path(url), phase1.settings.data_dir.parent / url, phase1.settings.data_dir / url):
+        try:
+            if url and cand.is_dir():
+                path = cand.resolve()
+                break
+        except OSError:
+            continue
+    if path is None:
+        raise HTTPException(status_code=409, detail="the repository has no local folder (index a local path)")
+    lab = _get_lab()
+    return _lab_call(lab.create, req.repo_id, str(path), req.instruction, req.files, req.engine,
+                     req.test_command, req.test_cwd, req.context, req.max_removed_ratio, req.allow_new_files)
+
+
+@app.get("/api/v1/lab/proposals/{pid}")
+async def lab_get(pid: str):
+    return _lab_call(_get_lab().load, pid)
+
+
+def _post_lab_repo_sync(repo_id: str) -> dict:
+    """After Lab apply/revert: incrementally re-index and re-check open ICE goals."""
+    sync_info: dict = {"reindexed": False, "ice_goals_synced": 0}
+    try:
+        if _phase1 is not None and _phase1.db.get_repository(repo_id) is not None:
+            sync_info["reindex"] = _phase1.incremental_update(repo_id)
+            sync_info["reindexed"] = True
+            name = _repo_name(_phase1, repo_id)
+            from app.core.bridge.ice_client import get_ice_client
+
+            client = get_ice_client()
+            cid = client.repo_case(name, False)
+            if cid:
+                goals = client.list_goals_with_maturity(cid)
+                synced = 0
+                for g in goals[:5]:
+                    gid = g.get("goal_id")
+                    if gid and g.get("status", "active") == "active":
+                        try:
+                            client.sync_goal_maturity(gid, repo_id)
+                            synced += 1
+                        except Exception:
+                            pass
+                sync_info["ice_goals_synced"] = synced
+                sync_info["case_id"] = cid
+    except Exception as exc:
+        sync_info["sync_error"] = str(exc)[:200]
+    return sync_info
+
+
+@app.post("/api/v1/lab/proposals/{pid}/apply")
+async def lab_apply(pid: str, request: Request, force: bool = False, acknowledge: bool = False,
+                    user: dict = Depends(require_auth)):
+    """Write the proposal into the repository (originals backed up).
+    'review' proposals need acknowledge=true; 'rejected' ones need force=true."""
+    _enforce_lab_local_safety(request)
+    res = await asyncio.to_thread(_lab_call, _get_lab().apply, pid, force, acknowledge)
+    if res.get("status") == "applied" and res.get("repo_id"):
+        res["post_apply"] = await asyncio.to_thread(_post_lab_repo_sync, res["repo_id"])
+    return res
+
+
+@app.post("/api/v1/lab/proposals/{pid}/revert")
+async def lab_revert(pid: str, request: Request, user: dict = Depends(require_auth)):
+    """Restore the files exactly as they were before apply."""
+    _enforce_lab_local_safety(request)
+    res = await asyncio.to_thread(_lab_call, _get_lab().revert, pid)
+    if res.get("status") == "reverted" and res.get("repo_id"):
+        res["post_revert"] = await asyncio.to_thread(_post_lab_repo_sync, res["repo_id"])
+    return res
+
+
+@app.delete("/api/v1/lab/proposals/{pid}")
+async def lab_discard(pid: str, request: Request, user: dict = Depends(require_auth)):
+    _enforce_lab_local_safety(request)
+    return await asyncio.to_thread(_lab_call, _get_lab().discard, pid)
+
+
+@app.get("/api/v1/repos/{repo_id}/risk")
+async def get_risk(repo_id: str, limit: int = 20):
+    """Files ranked by predicted defect / tech-debt risk, with model features."""
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    if not hasattr(phase1.db, "risk_overview"):
+        raise HTTPException(status_code=501, detail="Not supported by this relational store")
+    files = await asyncio.to_thread(phase1.db.risk_overview, repo_id, limit)
+    return {"repo_id": repo_id, "files": files, "total": len(files)}
+
+
+@app.get("/api/v1/repos/{repo_id}/queries")
+async def get_recent_queries(repo_id: str, limit: int = 20):
+    """Most recent questions asked about this repository."""
+    phase1, _ = get_pipelines()
+    if not hasattr(phase1.db, "recent_queries"):
+        raise HTTPException(status_code=501, detail="Not supported by this relational store")
+    rows = await asyncio.to_thread(phase1.db.recent_queries, repo_id, limit)
+    return {"repo_id": repo_id, "queries": rows, "total": len(rows)}
 
 
 @app.get("/api/v1/repos/{repo_id}/intent")
@@ -674,6 +1148,231 @@ def get_file_content(
     }
 
 
+# --------------------------------------------------------------------- ICE cognitive bridge
+class ICEAdviseRequest(BaseModel):
+    statement: str
+    clarity_level: int = 2
+    case_id: str = "case_default"
+
+
+class ICEIngestFindingRequest(BaseModel):
+    finding: dict
+    case_id: str = "case_default"
+    repo_id: str | None = None  # placeholder case_id + repo_id -> ICE case "RepoIntel: <repo_id>"
+
+
+class ICEEventRequest(BaseModel):
+    event_type: str
+    repo_id: str = "default"
+    file_path: str | None = None
+    symbol: str | None = None
+    finding_id: str | None = None
+    severity: str | None = None
+    details: dict = Field(default_factory=dict)
+    case_id: str | None = None  # real ICE case id -> ICE persists HIGH/CRITICAL as evidence
+
+
+class ICELearnHarnessImportRequest(BaseModel):
+    data_dir: str | None = None
+    max_sessions: int = 5
+
+
+@app.get("/api/v1/ice/status")
+async def ice_status():
+    """Check connectivity to ICE and its cognitive capabilities."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.get_status()
+
+
+@app.get("/api/v1/ice/goals")
+async def ice_goals(case_id: str = "case_default", kind: str | None = None):
+    """Retrieve active project goals, intent kinds, and clarity levels from ICE."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.get_active_goals(case_id=case_id, kind=kind)
+
+
+@app.get("/api/v1/ice/intent")
+async def ice_intent(case_id: str = "case_default"):
+    """Retrieve the 8-slot project intent profile from ICE."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.get_intent_profile(case_id=case_id)
+
+
+@app.get("/api/v1/ice/hypotheses")
+async def ice_hypotheses(case_id: str = "case_default", status: str | None = None):
+    """Retrieve active competing hypotheses from ICE."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.get_hypotheses(case_id=case_id, status=status)
+
+
+@app.post("/api/v1/ice/advise")
+@app.post("/api/v1/repointel/advise")
+async def ice_advise(req: ICEAdviseRequest):
+    """Ask ICE for recommended next steps combining goal clarity and codebase maturity."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.advise_next_step(
+        statement=req.statement,
+        clarity_level=req.clarity_level,
+        case_id=req.case_id,
+    )
+
+
+@app.post("/api/v1/ice/ingest-finding")
+async def ice_ingest_finding_endpoint(req: ICEIngestFindingRequest, user: dict = Depends(require_auth)):
+    """Push a RepoIntel security/bug/smell finding into ICE's investigation graph.
+
+    status: ingested | queued_offline (durable outbox) | rejected (ICE 4xx).
+    """
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.ingest_finding(finding=req.finding, case_id=req.case_id, repo_id=req.repo_id)
+
+
+@app.post("/api/v1/ice/event")
+async def ice_event_endpoint(req: ICEEventRequest, user: dict = Depends(require_auth)):
+    """Forward code event (RepositoryFilesChanged, FindingDetected, etc.) to ICE event webhook."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    return await client.emit_repointel_event(
+        req.event_type,
+        repo_id=req.repo_id,
+        file_path=req.file_path,
+        symbol=req.symbol,
+        finding_id=req.finding_id,
+        severity=req.severity,
+        details=req.details,
+        case_id=req.case_id,
+    )
+
+
+@app.post("/api/v1/ice/import-learnharness")
+async def ice_import_learnharness_endpoint(req: ICELearnHarnessImportRequest,
+                                           user: dict = Depends(require_auth)):
+    """Import external LearnHarness educational sessions and knowledge graph into ICE."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    # May fall back to a local subprocess: keep it off the event loop.
+    return await asyncio.to_thread(
+        client.sync_import_learnharness, data_dir=req.data_dir, max_sessions=req.max_sessions)
+
+
+@app.get("/api/v1/ice/context")
+async def ice_context(case_id: str = "case_default"):
+    """Summary, hypotheses, contradictions, gaps and suggestions for an ICE case (one call)."""
+    from app.core.bridge.ice_client import get_ice_client
+    return await get_ice_client().get_investigation_context(case_id)
+
+
+def _repo_name(phase1, repo_id: str) -> str:
+    from app.db.sqlite_store import repo_display_name
+
+    rec = phase1.db.get_repository(repo_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    return repo_display_name(rec.get("name") or rec.get("url") or "", repo_id)
+
+
+def _ice_call(fn, *args):
+    try:
+        return fn(*args)
+    except ConnectionError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/v1/ice/repo/{repo_id}/goals")
+async def ice_repo_goals(repo_id: str):
+    """Goals of this repository's ICE case ("RepoIntel: <repo>"), with the latest
+    maturity for each. case_id is null when no case exists yet."""
+    from app.core.bridge.ice_client import get_ice_client
+
+    phase1, _ = get_pipelines()
+    name = _repo_name(phase1, repo_id)
+    client = get_ice_client()
+    cid = await asyncio.to_thread(client.repo_case, name, False)
+    if not cid:
+        return {"repo": name, "case_id": None, "goals": []}
+    goals = await asyncio.to_thread(_ice_call, client.list_goals_with_maturity, cid)
+    return {"repo": name, "case_id": cid, "goals": goals}
+
+
+class ICEGoalRequest(BaseModel):
+    statement: str = Field(..., min_length=3, max_length=2000)
+    kind: str = "goal"
+    clarity_level: int = Field(2, ge=1, le=4)
+    priority: int | None = Field(None, ge=1, le=5)
+    success_criteria: str | None = Field(None, max_length=2000)
+    tags: list[str] = Field(default_factory=list)
+    target_date: str | None = None
+
+
+@app.post("/api/v1/ice/repo/{repo_id}/goals")
+async def ice_repo_create_goal(repo_id: str, req: ICEGoalRequest, user: dict = Depends(require_auth)):
+    """Record a goal for this repository (creates its ICE case on first use)."""
+    from app.core.bridge.ice_client import get_ice_client
+
+    phase1, _ = get_pipelines()
+    name = _repo_name(phase1, repo_id)
+    client = get_ice_client()
+    cid = await asyncio.to_thread(client.repo_case, name, True)
+    if not cid:
+        raise HTTPException(status_code=503, detail="ICE is unreachable or has no database")
+    payload = {k: v for k, v in req.model_dump().items() if v not in (None, [], "")}
+    return await asyncio.to_thread(_ice_call, client.create_goal, cid, payload)
+
+
+@app.post("/api/v1/ice/repo/{repo_id}/goals/{goal_id}/sync-maturity")
+async def ice_repo_sync_maturity(repo_id: str, goal_id: str, user: dict = Depends(require_auth)):
+    """Have ICE check this goal against this repository's code graph."""
+    from app.core.bridge.ice_client import get_ice_client
+
+    phase1, _ = get_pipelines()
+    return await asyncio.to_thread(_ice_call, get_ice_client().sync_goal_maturity, goal_id, repo_id)
+
+
+class ICEResearchRequest(BaseModel):
+    query: str = Field(..., min_length=3, max_length=300)
+    include_github: bool = True
+    max_results: int = Field(3, ge=1, le=8)
+
+
+@app.post("/api/v1/ice/repo/{repo_id}/research")
+async def ice_repo_research(repo_id: str, req: ICEResearchRequest, user: dict = Depends(require_auth)):
+    """Web + GitHub research through ICE, stored as evidence in this repo's case."""
+    from app.core.bridge.ice_client import get_ice_client
+
+    phase1, _ = get_pipelines()
+    name = _repo_name(phase1, repo_id)
+    client = get_ice_client()
+    cid = await asyncio.to_thread(client.repo_case, name, True)
+    if not cid:
+        raise HTTPException(status_code=503, detail="ICE is unreachable or has no database")
+    return await asyncio.to_thread(_ice_call, client.web_research, cid, req.query,
+                                   req.include_github, req.max_results)
+
+
+@app.get("/api/v1/ice/outbox")
+async def ice_outbox_status():
+    """Writes queued while ICE was unreachable."""
+    from app.core.bridge.ice_client import get_ice_client
+    return await asyncio.to_thread(get_ice_client().outbox_status)
+
+
+@app.post("/api/v1/ice/outbox/flush")
+async def ice_outbox_flush(limit: int = 500, user: dict = Depends(require_auth)):
+    """Replay queued findings/events to ICE (stops at the first transport failure)."""
+    from app.core.bridge.ice_client import get_ice_client
+    client = get_ice_client()
+    client.reset_breaker()  # an operator asked explicitly: try now
+    return await asyncio.to_thread(client.flush_outbox, max(1, min(limit, 5000)))
+
+
 @app.get("/api/v1/architecture/{repo_id}")
 def architecture(repo_id: str):
     """MCP tool get_architecture (§10.3.1) exposed over REST."""
@@ -758,7 +1457,8 @@ if PROMETHEUS:
 async def dashboard():
     index = FRONTEND_DIR / "index.html"
     if index.exists():
-        return FileResponse(index)
+        # Revalidate on every load so UI updates are never hidden by the cache.
+        return FileResponse(index, headers={"Cache-Control": "no-cache"})
     return {"name": "RepoIntel AI API", "docs": "/docs", "health": "/api/v1/health"}
 
 

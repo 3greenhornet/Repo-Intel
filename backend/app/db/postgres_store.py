@@ -48,7 +48,8 @@ class PostgresStore:
     # ---- interface parity with SQLiteDatabase ----
     def upsert_repository(self, snapshot: RepositorySnapshot, stats: dict,
                           status: str = "indexing") -> None:
-        name = snapshot.repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git") or snapshot.repo_id[:8]
+        from app.db.sqlite_store import repo_display_name
+        name = repo_display_name(snapshot.repo_url, snapshot.repo_id)
         with self._cursor() as cur:
             cur.execute("""
                 INSERT INTO repositories (id, url, name, branch, last_indexed_commit,

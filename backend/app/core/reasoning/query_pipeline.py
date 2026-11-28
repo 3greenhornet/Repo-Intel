@@ -73,6 +73,42 @@ def is_abstention(answer: str) -> bool:
     return False
 
 
+
+def _describe_contradictions(relations, evidence) -> list[dict]:
+    """FIX-UI-09: one entry per unordered pair, with the file, lines, evidence
+    number and a short excerpt of both sides, so a reader can judge it."""
+    index = {e.chunk.id: (n, e) for n, e in enumerate(evidence or [], 1)}
+    out: list[dict] = []
+    seen: set = set()
+
+    def side(eid: str) -> dict:
+        n, e = index.get(eid, (None, None))
+        if e is None:
+            return {"evidence_id": eid}
+        p = e.provenance
+        text = " ".join((e.chunk.content or "").split())
+        return {
+            "evidence_id": eid, "evidence_number": n,
+            "file": p.source_file if p else e.chunk.file_path,
+            "line_start": (p.line_start if p else e.chunk.start_line) or 0,
+            "line_end": (p.line_end if p else e.chunk.end_line) or 0,
+            "chunk_type": getattr(e.chunk, "chunk_type", None),
+            "excerpt": text[:220],
+        }
+
+    for r in relations or []:
+        key = frozenset((r.evidence_a, r.evidence_b))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "evidence_a": r.evidence_a, "evidence_b": r.evidence_b,
+            "confidence": round(r.confidence, 3),
+            "a": side(r.evidence_a), "b": side(r.evidence_b),
+        })
+    out.sort(key=lambda c: -c["confidence"])
+    return out
+
 class Phase2Pipeline:
     """The runtime query pipeline bound to a Phase 1 knowledge base."""
 
@@ -164,11 +200,7 @@ class Phase2Pipeline:
             follow_up_questions=follow_ups,
             retrieval_sources=self._source_counts(budget.evidence),
             evidence_files=_dedup_files(budget.evidence),
-            contradictions=[
-                {"evidence_a": r.evidence_a, "evidence_b": r.evidence_b,
-                 "confidence": round(r.confidence, 3)}
-                for r in (contradictions or [])
-            ],
+            contradictions=_describe_contradictions(contradictions, budget.evidence),
             prior_investigations=[
                 {"id": inv.get("id"), "query": inv.get("query")}
                 for inv in related

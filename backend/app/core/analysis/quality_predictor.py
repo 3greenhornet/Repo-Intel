@@ -192,16 +192,86 @@ class QualityPredictor:
                     "top_features": attributions[:5]
                 }
         except Exception as exc:
-            logger.debug(f"TreeSHAP calculation fallback: {exc}")
-            fallback_attrs = [
-                {"feature": k, "shap_value": round(float(features.get(k, 0.0)), 4)}
-                for k in FEATURE_ORDER if features.get(k, 0.0) > 0
-            ]
-            fallback_attrs.sort(key=lambda x: x["shap_value"], reverse=True)
-            return {
-                "method": "feature_weight_fallback",
-                "top_features": fallback_attrs[:5]
-            }
+            logger.debug(f"TreeSHAP unavailable ({exc}); using tree-path attribution")
+            # FIX-UI-10: the previous fallback returned RAW feature values
+            # (e.g. token_count=343) under the key "shap_value", presenting them
+            # as attributions. Saabas tree-path attribution is a real (if
+            # approximate) per-prediction explanation computed from the trees.
+            model = self._models.get("defect_predictor") or self._models.get("smell_predictor")
+            try:
+                contrib, base, units = tree_path_attributions(
+                    model, [float(features.get(k, 0.0)) for k in FEATURE_ORDER])
+                attrs = [
+                    {"feature": name, "shap_value": round(c, 4), "contribution": round(c, 4),
+                     "value": round(float(features.get(name, 0.0)), 4)}
+                    for name, c in zip(FEATURE_ORDER, contrib) if abs(c) > 1e-9
+                ]
+                attrs.sort(key=lambda x: abs(x["contribution"]), reverse=True)
+                return {
+                    "method": "Saabas tree-path attribution (approximates TreeSHAP; "
+                              "install 'shap' for exact values)",
+                    "units": units, "base_value": round(base, 4),
+                    "top_features": attrs[:8],
+                }
+            except Exception as exc2:
+                logger.debug(f"tree-path attribution failed: {exc2}")
+                raw = [
+                    {"feature": k, "value": round(float(features.get(k, 0.0)), 4)}
+                    for k in FEATURE_ORDER if features.get(k, 0.0)
+                ]
+                raw.sort(key=lambda x: abs(x["value"]), reverse=True)
+                return {"method": "raw_features_no_attribution", "units": "raw feature value",
+                        "top_features": raw[:8]}
+
+
+def tree_path_attributions(model, x: list[float]) -> tuple[list[float], float, str]:
+    """Saabas attribution for scikit-learn tree ensembles: walk each tree's
+    decision path and credit every change in node value to the split feature.
+    Sums exactly to (prediction - base). Returns (per-feature, base, units).
+
+    RandomForestClassifier -> probability of class 1 (mean over trees).
+    GradientBoosting*      -> raw score (log-odds for the classifier),
+                              scaled by the learning rate.
+    """
+    n_features = len(x)
+    contrib = [0.0] * n_features
+
+    def walk(tree, value_fn) -> float:
+        t = tree.tree_
+        node = 0
+        cur = value_fn(t, node)
+        base = cur
+        while t.children_left[node] != -1:
+            f = t.feature[node]
+            node = (t.children_left[node] if x[f] <= t.threshold[node]
+                    else t.children_right[node])
+            nxt = value_fn(t, node)
+            contrib[f] += nxt - cur
+            cur = nxt
+        return base
+
+    name = type(model).__name__
+    if name.startswith("RandomForest") or name.startswith("ExtraTrees"):
+        def pos_prob(t, node):
+            v = t.value[node][0]
+            total = float(sum(v)) or 1.0
+            return float(v[1]) / total if len(v) > 1 else float(v[0]) / total
+        bases = [walk(est, pos_prob) for est in model.estimators_]
+        k = len(bases) or 1
+        return [c / k for c in contrib], sum(bases) / k, "probability (class 1)"
+
+    if name.startswith("GradientBoosting"):
+        lr = float(model.learning_rate)
+        trees = [row[0] for row in model.estimators_]
+        for tr in trees:
+            walk(tr, lambda t, n: float(t.value[n][0][0]))
+        scaled = [c * lr for c in contrib]
+        is_clf = "Classifier" in name
+        pred = float(model.decision_function([x])[0] if is_clf else model.predict([x])[0])
+        # base = prior (init estimator) + every tree's root value; base + sum == pred
+        return scaled, pred - sum(scaled), ("log-odds" if is_clf else "model output")
+
+    raise TypeError(f"unsupported model for tree-path attribution: {name}")
 
 
 

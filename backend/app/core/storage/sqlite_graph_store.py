@@ -345,33 +345,69 @@ class SQLiteGraphStore:
         }})
         return {"backend": "sqlite_cte", "nodes": len(node_rows), "edges": len(edge_rows)}
 
+    # ------------------------------------------------------------------ repo scoping
+    # FIX-UI-01: symbol ids ("path::name::line") are not repo-qualified, so
+    # every graph query used to span ALL indexed repositories (a 12-file repo
+    # reported 96 files and another repo's hub symbols). A repo's symbols are
+    # exactly the targets of CONTAINS edges from its repo-qualified file nodes.
+    def _repo_symbol_ids(self, repo_id: str) -> set[str]:
+        prefix = f"file:{repo_id}:"
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT DISTINCT target_id FROM edges "
+            "WHERE edge_type = 'CONTAINS' AND substr(source_id, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        return {r[0] for r in cur.fetchall()}
+
     def get_impact_analysis(self, repo_id: str, symbol_name: str, max_depth: int = 5) -> list[dict]:
-        return self.trace_impact_radius(symbol_name, max_depth=max_depth)
+        rows = self.trace_impact_radius(symbol_name, max_depth=max_depth)
+        if not repo_id:
+            return rows
+        scope = self._repo_symbol_ids(repo_id)
+        return [r for r in rows if r.get("node_id") in scope] if scope else rows
 
     def get_architecture_summary(self, repo_id: str) -> dict:
         cursor = self.conn.cursor()
-        cursor.execute("SELECT entity_type, count(*) FROM nodes GROUP BY entity_type")
-        counts = {r[0]: r[1] for r in cursor.fetchall()}
-
-        cursor.execute("SELECT count(*) FROM edges WHERE edge_type = 'CALLS'")
-        call_edges = cursor.fetchone()[0]
-
+        prefix = f"file:{repo_id}:"
+        scope_sql = (
+            "SELECT DISTINCT target_id FROM edges "
+            "WHERE edge_type = 'CONTAINS' AND substr(source_id, 1, ?) = ?"
+        )
         cursor.execute(
-            """
-            SELECT n.qualified_name, count(e.source_id) as in_degree
+            "SELECT count(*) FROM nodes WHERE entity_type = 'File' AND substr(id, 1, ?) = ?",
+            (len(prefix), prefix),
+        )
+        files = cursor.fetchone()[0]
+        cursor.execute(
+            f"SELECT entity_type, count(*) FROM nodes WHERE id IN ({scope_sql}) GROUP BY entity_type",
+            (len(prefix), prefix),
+        )
+        counts = {r[0]: r[1] for r in cursor.fetchall()}
+        cursor.execute(
+            f"SELECT count(*) FROM edges WHERE edge_type = 'CALLS' AND target_id IN ({scope_sql})",
+            (len(prefix), prefix),
+        )
+        call_edges = cursor.fetchone()[0]
+        cursor.execute(
+            f"""
+            SELECT n.qualified_name, count(e.source_id) AS in_degree
             FROM edges e
             JOIN nodes n ON e.target_id = n.id
             WHERE e.edge_type = 'CALLS' AND n.qualified_name != ''
+              AND e.target_id IN ({scope_sql})
             GROUP BY n.qualified_name
-            ORDER BY in_degree DESC
-            LIMIT 10;
-            """
+            ORDER BY in_degree DESC, n.qualified_name
+            LIMIT 10
+            """,
+            (len(prefix), prefix),
         )
         hub_symbols = cursor.fetchall()
 
         return {
             "backend": "sqlite_cte",
-            "code_files": counts.get("File", 0),
+            "repo_id": repo_id,
+            "code_files": files,
             "functions": counts.get("Function", 0),
             "classes": counts.get("Class", 0),
             "call_edges": call_edges,
@@ -383,7 +419,7 @@ class SQLiteGraphStore:
         if not target:
             return []
         if intent.type == "impact":
-            return self.trace_impact_radius(target, max_depth=depth)[:top_k]
+            return self.get_impact_analysis(repo_id, target, max_depth=depth)[:top_k]
         if intent.type == "callers":
             cursor = self.conn.cursor()
             cursor.execute(
@@ -395,9 +431,11 @@ class SQLiteGraphStore:
                 WHERE e.edge_type = 'CALLS' AND (target_n.qualified_name = ? OR target_n.id = ?)
                 LIMIT ?
                 """,
-                (target, target, top_k),
+                (target, target, top_k * 10),  # over-fetch: filtered to this repo below
             )
-            return [dict(r, relation="calls", other=target) for r in cursor.fetchall()]
+            rows = [dict(r, relation="calls", other=target) for r in cursor.fetchall()]
+            scope = self._repo_symbol_ids(repo_id) if repo_id else set()
+            return ([r for r in rows if r["node_id"] in scope] if scope else rows)[:top_k]
         if intent.type == "symbol_lookup":
             cursor = self.conn.cursor()
             cursor.execute(
@@ -410,6 +448,44 @@ class SQLiteGraphStore:
     def clear_repo(self, repo_id: str) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM nodes WHERE id LIKE ? OR id LIKE ?", (f"repo:{repo_id}%", f"file:{repo_id}%"))
+
+    def purge_repo(self, repo_id: str) -> dict:
+        """Remove a repository from the graph completely (FIX-UI-12).
+
+        Symbol ids are not repo-qualified, so a symbol is deleted only when no
+        OTHER repository's file still CONTAINS it (two checkouts of the same
+        project share symbol ids). Edges touching deleted nodes go too;
+        clear_repo() left them dangling.
+        """
+        prefix = f"file:{repo_id}:"
+        fprefix = f"finding:{repo_id}:"
+        cur = self.conn.cursor()
+        cur.execute(
+            "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'CONTAINS' "
+            "AND substr(source_id, 1, ?) = ?", (len(prefix), prefix))
+        symbols = {r[0] for r in cur.fetchall()}
+        shared: set[str] = set()
+        if symbols:
+            cur.execute(
+                "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'CONTAINS' "
+                "AND source_id LIKE 'file:%' AND substr(source_id, 1, ?) != ?",
+                (len(prefix), prefix))
+            shared = {r[0] for r in cur.fetchall()} & symbols
+        doomed_symbols = sorted(symbols - shared)
+        with self.conn:
+            cur.execute(
+                "SELECT id FROM nodes WHERE id = ? OR substr(id, 1, ?) = ? OR substr(id, 1, ?) = ?",
+                (f"repo:{repo_id}", len(prefix), prefix, len(fprefix), fprefix))
+            own = [r[0] for r in cur.fetchall()] + doomed_symbols
+            for i in range(0, len(own), 400):
+                batch = own[i:i + 400]
+                ph = ",".join("?" * len(batch))
+                self.conn.execute(
+                    f"DELETE FROM edges WHERE source_id IN ({ph}) OR target_id IN ({ph})", batch + batch)
+                self.conn.execute(f"DELETE FROM nodes WHERE id IN ({ph})", batch)
+            # CONTAINS edges from this repo's files to symbols another repo still owns
+            self.conn.execute("DELETE FROM edges WHERE substr(source_id, 1, ?) = ?", (len(prefix), prefix))
+        return {"nodes_deleted": len(own), "shared_symbols_kept": len(shared)}
 
     def stats(self) -> dict:
         cursor = self.conn.cursor()

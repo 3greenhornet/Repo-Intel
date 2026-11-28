@@ -35,6 +35,7 @@ dependencies; compatible with Claude Code / Pi style registration:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -87,6 +88,51 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "repo_id": {"type": "string"}},
          "required": ["repo_id"]}},
+    {"name": "ice_get_goals",
+     "description": "Query active project goals, intent kinds, and clarity levels (1-4) from ICE.",
+     "inputSchema": {"type": "object", "properties": {
+         "case_id": {"type": "string", "default": "case_default"}}}},
+    {"name": "ice_get_intent_profile",
+     "description": "Get project 8-slot intent profile (problem, users, outcomes, constraints) from ICE.",
+     "inputSchema": {"type": "object", "properties": {
+         "case_id": {"type": "string", "default": "case_default"}}}},
+    {"name": "ice_get_hypotheses",
+     "description": "Query competing explanations, hypotheses, and contradictions from ICE.",
+     "inputSchema": {"type": "object", "properties": {
+         "case_id": {"type": "string", "default": "case_default"}}}},
+    {"name": "ice_ingest_finding",
+     "description": "Push a RepoIntel security/bug finding into ICE as evidence.",
+     "inputSchema": {"type": "object", "properties": {
+         "finding": {"type": "object"}, "case_id": {"type": "string", "default": "case_default"}},
+         "required": ["finding"]}},
+    {"name": "ice_advise_next_step",
+     "description": "Ask ICE for actionable next steps combining goal clarity level with codebase maturity.",
+     "inputSchema": {"type": "object", "properties": {
+         "statement": {"type": "string"}, "clarity_level": {"type": "integer", "default": 2},
+         "case_id": {"type": "string", "default": "case_default"}},
+         "required": ["statement"]}},
+    {"name": "invoke_ice_tool",
+     "description": "Call any ICE (Investigation Continuity Engine) tool by name. ICE manages investigation cases, hypotheses, contradictions, evidence, and reasoning across sessions.",
+     "inputSchema": {"type": "object", "properties": {
+         "tool_name": {"type": "string", "description": "ICE tool name (e.g., create_case, list_hypotheses, build_ach_matrix, search_evidence, get_suggestions)"},
+         "arguments": {"type": "object", "description": "Tool arguments as a JSON object"}},
+         "required": ["tool_name", "arguments"]}},
+    {"name": "get_investigation_context",
+     "description": "Get the current investigation context from ICE for a codebase question. Returns active hypotheses, contradictions, suggestions, and related evidence.",
+     "inputSchema": {"type": "object", "properties": {
+         "case_id": {"type": "string", "description": "ICE case ID", "default": "case_default"}},
+         "required": ["case_id"]}},
+    {"name": "ice_guide_import_learnharness",
+     "description": "Import and synchronize existing LearnHarness sessions, architectural lessons, and invariants from local disk into ICE.",
+     "inputSchema": {"type": "object", "properties": {
+         "data_dir": {"type": "string", "description": "Path to LearnHarness data directory (optional)"},
+         "max_sessions": {"type": "integer", "description": "Max sessions to import", "default": 5}}}},
+    {"name": "ice_guide_walkthrough",
+     "description": "Get progressive Socratic walkthrough, architectural lessons, and hints for a codebase topic.",
+     "inputSchema": {"type": "object", "properties": {
+         "topic": {"type": "string", "description": "Topic or module to walk through"},
+         "case_id": {"type": "string", "description": "ICE case ID", "default": "case_default"}},
+         "required": ["topic"]}},
 ]
 
 DISCOVERY = {
@@ -207,6 +253,81 @@ def handle_tool(name: str, arguments: dict) -> dict:
             "repo_id": repo_id, "health_score": score, "grade": grade,
             "by_severity": by_sev, "total_findings": len(findings),
         }, default=str)}]}
+
+    if name == "ice_get_goals":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_get_active_goals(case_id=arguments.get("case_id", "case_default"))
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "ice_get_intent_profile":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_get_intent_profile(case_id=arguments.get("case_id", "case_default"))
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "ice_get_hypotheses":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_get_hypotheses(case_id=arguments.get("case_id", "case_default"))
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "ice_ingest_finding":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_ingest_finding(
+            finding=arguments.get("finding", {}),
+            case_id=arguments.get("case_id", "case_default"),
+            repo_id=arguments.get("repo_id"),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "ice_advise_next_step":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_advise_next_step(
+            statement=arguments.get("statement", ""),
+            clarity_level=arguments.get("clarity_level", 2),
+            case_id=arguments.get("case_id", "case_default"),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "invoke_ice_tool":
+        from app.core.mcp.ice_bridge import call_ice
+        try:
+            result = asyncio.run(call_ice(arguments["tool_name"], arguments.get("arguments", {})))
+            return {"content": [{"type": "text", "text": json.dumps(result, default=str)}]}
+        except Exception as exc:
+            return {"content": [{"type": "text", "text": f"ICE tool failed: {exc}"}]}
+
+    if name == "get_investigation_context":
+        from app.core.bridge.ice_client import get_ice_client
+        case_id = arguments.get("case_id", "case_default")
+        try:
+            # One event loop, five concurrent ICE reads (summary, hypotheses,
+            # contradictions, gaps, suggestions) instead of three serial runs.
+            ctx = asyncio.run(get_ice_client().get_investigation_context(case_id))
+            return {"content": [{"type": "text", "text": json.dumps(ctx, default=str)}]}
+        except Exception as exc:
+            return {"content": [{"type": "text", "text": f"Failed to get investigation context: {exc}"}]}
+
+    if name == "ice_guide_import_learnharness":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_import_learnharness(
+            data_dir=arguments.get("data_dir"),
+            max_sessions=int(arguments.get("max_sessions", 5)),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
+
+    if name == "ice_guide_walkthrough":
+        from app.core.bridge.ice_client import get_ice_client
+        client = get_ice_client()
+        res = client.sync_get_socratic_walkthrough(
+            topic=arguments.get("topic", ""),
+            case_id=arguments.get("case_id", "case_default"),
+        )
+        return {"content": [{"type": "text", "text": json.dumps(res, indent=2, default=str)}]}
 
     return {"content": [{"type": "text", "text": f"Unknown tool {name}"}]}
 

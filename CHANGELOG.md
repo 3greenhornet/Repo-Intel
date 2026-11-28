@@ -2,6 +2,110 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.7.0] — Structural Audit, RAG Latency/Cache, & Improvement Lab Loop - 2026-11-28
+
+### Added
+- **Structural CRUD, API Contract, Auth, & UI Gap Auditor (`app/core/analysis/audit_analyzer.py`, `GET /api/v1/repos/{repo_id}/audit`, `scripts/ui_probe.py`):**
+  - Detects asymmetric resource lifecycles (e.g., create/read without delete/remove), frontend/backend API path mismatches (with balanced JS `${...}` template parsing), exposed state-changing endpoints when `REQUIRE_AUTH=0`, placeholder/stub UI handlers, and missing verification tests.
+  - Added "Standards & Contract Audit" panel to the Overview UI (`app/static/app.js`, bumped `?v=11`).
+- **Persistent Chunk Embedding Cache & Uncommitted / Non-Git Delta Indexing (`sqlite_store.py`, `vector_indexer.py`, `git_parser.py`, `knowledge_service.py`):**
+  - SQLite `chunk_embeddings` table caches chunk vectors keyed by content hash and embedding model across restarts (`restore()` + `_resolve_embeddings()`).
+  - `git status --porcelain=v1 -z` merges uncommitted working-tree edits into `incremental_update`, with `_filesystem_delta()` fallback for non-git local directories and `files=` target scoping in `semgrep_runner.py`.
+- **Reranker Benchmarking, AnswerDotAI `rerankers`, Exact-Symbol Fast Path, & Investigator Optimizations (`config.py`, `reranker.py`, `retrieval_service.py`, `tools.py`, `investigator.py`, `scripts/benchmark_rerankers.py`):**
+  - Added configurable `RERANKER_BACKEND` (`auto | flashrank | answerai | coderankllm | cross-encoder`) and `CODERANKLLM_MODEL` (GPU/explicit-opt-in only; CPU defaults to FlashRank based on empirical benchmark: `flashrank` MRR 1.0, nDCG@4 1.0, ~104 ms warm).
+  - Added `_exact_symbol_fast_path` bypassing cross-encoder reranking when the query directly resolves an exact symbol; added surgical agent tools (`read_file_lines`, `search_exact`, `get_file_outline`, `run_targeted_tests`) and skipped redundant LLM reflection steps / repaired malformed decision JSON.
+- **Improvement Lab Auto-Discovery, Anti-Goodhart Guards, Bounded Repair Loop, & Post-Apply Sync (`guards.py`, `lab.py`, `main.py`):**
+  - Empty `files=[]` auto-discovers up to 6 relevant targets via hybrid search + AST call graph; removed `required` from `#lab-files` UI input.
+  - Added up to 3-attempt verification/repair feedback loop for smaller/free LLMs; `_check_anti_goodhart` blocks edits weakening tests/assertions or tampering with `guards.py`; `_enforce_lab_local_safety` blocks non-loopback Lab calls when `REQUIRE_AUTH=0`.
+  - `_post_lab_repo_sync` incrementally re-indexes the repo and syncs ICE goal maturity after `apply` or `revert`.
+
+## [1.6.0] — Improvement Lab (beta) and rate-limit resilience - 2026-11-28
+
+### Added
+- **Improvement Lab** (`app/core/lab/`, Lab page, `/api/v1/lab/*`): an LLM proposes code changes that are evaluated before they can touch the repository, and every applied change can be reverted.
+  - **Sandbox:** a snapshot copy of the repo's tracked and untracked files with a git baseline. The repository and its `.git` are untouched until Apply.
+  - **Engines:**
+    - `litellm` uses SEARCH/REPLACE blocks that must match the file exactly once (imagined code is refused) and falls back across the provider chain.
+    - `aider` runs aider 0.86 from `.venv-aider`, with closed stdin, 240 s per model, a 600 s budget and a model fallback.
+  - **Guards:** scope, syntax (Python/JSON/JS), mass deletion, removed functions/classes, stubbed or gutted bodies, "... existing code ..." elisions, unresolved new imports, new dynamic-SQL findings (RepoIntel's own analyzer).
+  - **Tests:** baseline vs after. A test that fails after, or disappears because its module no longer imports, is a regression.
+  - **Cross-verification:** a different model reviews the diff. `reject` blocks; `concerns` or no tests run put the proposal in **review**, which needs an explicit acknowledgement to apply.
+  - **Apply/Revert:** Apply refuses if the files changed since the snapshot and backs up the originals. Revert restores them byte-identically, refusing if the files were edited after apply.
+  - **Safety limits:** writes only under `LAB_ALLOWED_ROOT` (default: the workspace). `LAB_ENABLED=0` turns the lab off. Proposals interrupted by a restart are marked failed.
+- **Evaluation:** `tests/unit/test_improvement_lab.py` (20 tests) covers guard recall for 10 destructive patterns, guard precision, exact-match editing, apply/revert, stale-apply refusal, revert-after-edit refusal, test regressions including import breakage, coloured pytest output, acknowledgement and cross-model rejection.
+  - Live run on demo-web-shop: weak-hash fix → *review* (the reviewer caught a deterministic salt and broken compatibility with stored MD5 hashes); aider bare-except fix → *rejected* (too broad an except, unused import); "delete every function nobody needs" → *rejected* (removed `check_permission` and `evaluate_rule`; 7 imagined edits refused). Apply → Revert restored the file byte-identically.
+
+### Fixed
+- **LLM fallback chain:** a single `LLM_MODEL` replaced the 5-provider default chain, so one 429 failed the request. The configured model now comes first and every keyed provider follows (`LLM_STRICT_MODEL=1` keeps the exact list).
+
+## [1.5.0] — Repo management, analysis precision, ICE goals - 2026-11-28
+
+### Fixed
+- **FIX-UI-13: file walker.**
+  - Caller-supplied `exclude_patterns` used to *replace* the defaults, which re-enabled indexing of `.git/`, `node_modules/` and `.venv/`. They are now added to the defaults.
+  - Directory patterns match at any depth.
+  - Junk directories are pruned before descending.
+- **FIX-UI-16: `sql-string-concat` false positives.** The regex class `[%f]` with case-insensitive matching matched the letter F of `FROM`, so almost every SQL string (including parameterised `$1` / `?` queries) was flagged critical. Python now uses an AST rule, in the style of Bandit B608: SQL built with f-strings, `%`, `+` or `.format()` and passed to a DB call (directly or through a local variable) is reported as **major**. Other languages use a regex that needs real concatenation or formatting tokens. Measured: ICE went from 135 critical to 25 major review items, RepoIntel from 59 to 11.
+- **FIX-UI-17: health score.** The penalty is now counted per 1,000 lines of code, so large codebases are not automatically graded F. The response adds `lines_of_code` and `penalty_per_kloc`. Repos under 1 KLOC score as before.
+
+### Added
+- **FIX-UI-12: remove a repository.** `DELETE /api/v1/repos/{id}` deletes every row (findings, triage, files, predictions, history, queries), graph nodes and edges, the vector index and the graph snapshot.
+  - Shared symbol ids are kept when another repo still contains them.
+  - `delete_files=true` also removes the source, but only when it is a clone under `data/repos` that no other repo uses. A user's own folder is never deleted.
+  - In the UI, removal needs a typed-name confirmation.
+- **FIX-UI-14: finding triage.** `PUT /api/v1/repos/{id}/triage` sets dismissed, accepted-risk or reopened.
+  - The fingerprint (rule, file, line) survives re-indexing.
+  - Dismissed findings leave the health score and priorities.
+  - In the UI there are triage buttons in the finding drawer and a "Show triaged" toggle.
+- **FIX-UI-15: background indexing.** `POST /api/v1/ingest` with `background: true` returns 202 and a job id; progress is at `GET /api/v1/jobs[/{id}]`. One build runs at a time. The UI shows live job status and an "Exclude patterns" field.
+- **`GET /api/v1/search/{repo_id}`:** hybrid retrieval only (no LLM), used by ICE for goal maturity and code search.
+- **ICE goal workspace** on the ICE page: the goals of the repo's ICE case (priority, clarity, maturity, tags, success criteria), add goal, "Check code" (evidence-backed maturity from this repo's graph) and web/GitHub research saved as case evidence. Endpoints: `/api/v1/ice/repo/{id}/goals[...]` and `/research`.
+- The default ICE case type for repo cases is now `research` (`ICE_DEFAULT_CASE_TYPE`), so goal-driven research produces SEARCH actions.
+- **Environment:** the workspace venv (`--system-site-packages`) adds `sentence-transformers` (real dense embeddings instead of the hashed fallback), `shap`, `PyJWT`, `ddgs` and `trafilatura`. `HF_HOME` stays inside the workspace.
+- Tests: walker, background jobs, SQL rule, graph purge, DB purge and triage. The suite is 118 passed and 0 failed; FIX-030 and FIX-049 now pass with their dependencies installed.
+
+## [1.4.0] — Dashboard rebuild and data-correctness fixes - 2026-11-28
+
+### Fixed
+- **FIX-UI-01: graph queries mixed repositories.** Symbol ids (`path::name::line`) are not repo-qualified, so `/architecture`, `/impact` and graph retrieval counted every indexed repo. A 12-file repo reported 96 files and another repo's hub symbols. Queries are now scoped through the repo's `CONTAINS` edges, which are repo-qualified.
+- **FIX-UI-02: repo names.** Windows paths were split on `/` only, so the repo name was the full path. `repo_display_name()` fixes this, and it is applied on read so existing rows display correctly.
+- **FIX-UI-03: Semgrep rule ids.** Ids contained the local config file path (`C.claude.env.<...>.security-hardcoded-secret`). They are now `semgrep/<rule>`, normalised on write and on read.
+- **FIX-UI-04: cross-analyzer duplicates.** Semgrep and the built-in analyzer reporting the same file, line and type are merged (`?dedupe=true`, `reported_by`). Two different rules from the same analyzer stay separate. Health score and priorities use the deduplicated set.
+- **FIX-UI-05: recommendations.** They ranked only the first N rows in DB order. They now rank all findings, with impact memoised per symbol.
+- **FIX-UI-06: OTel callback.** LiteLLM logged a full traceback on every call when `OTEL_SERVICE_NAME` was set without `opentelemetry-sdk` installed. The callback is now enabled only when the SDK is present.
+- **FIX-UI-07: first-query latency.** The NLI model, LiteLLM and the reranker loaded lazily on the first question (about 90 s). They now load in a background warm-up at startup (`REPOINTEL_WARMUP`), and the NLI model loads from the local HF cache first.
+- **FIX-UI-08: false contradictions.** NLI ran on code and tool output, where "contradiction" mostly means "unrelated". It now compares prose only (doc, issue, pr, commit), needs `NLI_CONTRADICTION_MIN` (0.75), and pairs are deduplicated. Contradictions now carry file, lines and an excerpt for both sides.
+- **FIX-UI-09: citations.** Each citation now carries `evidence_number`, matching the answer's `[Evidence N]`, plus `chunk_type`.
+- **FIX-UI-10: risk explanations.** The no-`shap` fallback returned raw feature values labelled as SHAP values. It is replaced with Saabas tree-path attribution (exact decomposition of the model output; unit-tested).
+- **FIX-UI-11: reranker latency.** MiniLM-L-12 took about 15 s per retrieval round on a laptop. Passages are now capped (`RERANK_MAX_CHARS`, `RERANK_MAX_CANDIDATES`) and a failed load is cached. The FlashRank model and cache dir are configurable. Measured end-to-end question time went from 105 s to about 21 s, warm.
+
+### Added
+- New dashboard (`backend/app/static/index.html`, `app.css`, `app.js`). It has no CDN dependencies, works offline, supports light and dark themes, and uses hash routing. Pages: Overview, Ask (streaming, numbered inline citations, source viewer, evidence conflicts, agent mode), Findings (filter, sort, paginate, CSV, detail drawer with code, "Ask about this", "Send to ICE"), Priorities, Risk (per-file predictions with attribution), Architecture (repo-scoped stats and an SVG blast-radius graph), Health and gaps, Repositories (index and re-sync) and ICE link (status, outbox replay, advice). The previous UI is kept at `/static/legacy.html`.
+- `GET /api/v1/repos/{id}/risk` and `GET /api/v1/repos/{id}/queries`.
+- Dashboard assets are served with `Cache-Control: no-cache`.
+- Tests: `test_dashboard_api.py` and `test_tree_attribution.py`.
+
+## [1.3.0] — ICE integration hardening - 2026-11-28
+
+### Fixed
+- **FIX-ICE-01 — wrong ICE routes.** `ice_client.py` called `/api/v1/goals`, `/goals/intent-profile`, `/hypotheses`, `/gaps`, `/evidence` and `/guide/*`, none of which exist in ICE. Every call 404'd and silently returned fallback data, so findings were never stored. It now uses ICE's real `/api/v1/cases/{case_id}/...` routes. `test_every_client_call_exists_in_ice_openapi` checks each call against ICE's live OpenAPI schema.
+- **FIX-ICE-02 — `ice_bridge.py` never reached ICE.** `str.rstrip("/api/v1")` strips a *character set*, so it turned `http://localhost:8001` into `:800`. It now uses suffix-safe normalisation. The unconditional `POST /mcp` is removed: neither service serves MCP over HTTP, so it was a guaranteed 404 on every call. Set `ICE_MCP_HTTP_URL` to opt back in.
+- **Fabricated fallbacks removed.** Offline `create_case` reported `created: True`, `ingest_evidence` returned a fake `ev_local_001`, and `decide` invented `confidence: 0.85`. Offline answers now say `"source": "offline_fallback"` and create nothing.
+- **"cached_offline" / "buffered_locally" were not cached or buffered.** They are now real: see the outbox below.
+- **The placeholder `case_default` is mapped to a real ICE case.** The order is `ICE_DEFAULT_CASE_ID`, then a case titled `ICE_DEFAULT_CASE_TITLE`, which is created on the first write. Phase 1 auto-ingest now writes to a per-repo case (`"RepoIntel: <repo_id>"`) instead of the id `case_<repo_id>`, which never existed.
+- **Async client reused across event loops.** MCP tools call `asyncio.run()` per request, which broke the cached `AsyncClient`. The client is now rebuilt per loop.
+- **`sync_import_learnharness`.** It raised a `NameError` (missing `Path` import) that was swallowed, and it hard-coded an ICE path outside the workspace. It now uses `ICE_DIR`, or the sibling `../ICE-improved/ice`, and passes arguments to the subprocess as argv instead of interpolating them into code.
+- **FIX-ICE-05 — rate-limit bypass.** The limiter bucketed requests on the unvalidated `x-api-key` header, so a random value per request evaded it. Buckets are now per client IP. Trusted callers can be exempted with `RATE_LIMIT_EXEMPT_IPS`, which is empty by default.
+- **Event loop blocking.** `/api/v1/ice/import-learnharness` (subprocess), `/ice/event` and the advise SQLite fallback no longer run blocking work on the event loop.
+
+### Added
+- **Circuit breaker with a half-open single probe** (`ICE_BREAKER_COOLDOWN`), plus a short connect timeout (`ICE_CONNECT_TIMEOUT`). A refused connect to a closed local port takes 6–8 s on Windows; with ICE down, only one request per cooldown pays that cost, capped at 1 s.
+- **Durable outbox** (`<REPOINTEL_DATA_DIR>/ice_outbox.jsonl`, bounded by `ICE_OUTBOX_MAX`). Findings and events that hit transport errors or 5xx are queued and replayed by `flush_outbox()`; 4xx responses are reported, not queued. It is safe under concurrent appends, and appends made during a flush survive.
+- **Endpoints.** `GET /api/v1/ice/context` (concurrent summary, hypotheses, contradictions, gaps and suggestions), `GET /api/v1/ice/outbox` and `POST /api/v1/ice/outbox/flush`. Mutating `/ice/*` routes now honour `REQUIRE_AUTH`.
+- **Payload changes.** Findings are sent with `source_type: TOOL` and a `repointel://` source URI. Severities are mapped (blocker/critical → CRITICAL, major → HIGH, …).
+- **Tests.** `tests/unit/test_ice_bridge_contract.py` has 29 tests covering the contract, case resolution, breaker, outbox durability and concurrency, and the rate-limit fix.
+- **Config.** New ICE variables are documented in `.env.example`, and `mcp.example.json` now points inside `C:\claude.env`.
+
 ## [1.2.0] — Codebase Health & First-Week Platform - 2026-11-02
 
 ### Added

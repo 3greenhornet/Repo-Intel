@@ -158,13 +158,14 @@ class Investigator:
             })
             tracer.log(step, thought, action_name, args, observation)
 
-            decision = self._reflect(goal, scratchpad)
-            if decision == "FINISH":
-                final_report = self._synthesize(goal, scratchpad)
-                break
-            if decision == "STUCK":
-                logger.info("Step %d: agent reports STUCK", step)
-                break
+            if self._needs_reflection(step, scratchpad):
+                decision = self._reflect(goal, scratchpad)
+                if decision == "FINISH":
+                    final_report = self._synthesize(goal, scratchpad)
+                    break
+                if decision == "STUCK":
+                    logger.info("Step %d: agent reports STUCK", step)
+                    break
 
         if final_report is None:
             final_report = self._synthesize(goal, scratchpad)
@@ -224,33 +225,56 @@ class Investigator:
             return None
         text = raw.strip()
 
-        # Strip markdown fences if the model emitted them
-        if text.startswith("```"):
-            text = re.sub(r"^```[a-zA-Z0-9_-]*\n?", "", text)
-            text = re.sub(r"\n?```\s*$", "", text)
+        # Strip markdown fences if the model emitted them (even mid-response)
+        if "```" in text:
+            fenced = re.search(r"```(?:json|[a-zA-Z0-9_-]*)\s*\n?(.*?)\n?```", text, re.DOTALL)
+            if fenced:
+                text = fenced.group(1).strip()
 
-        # Fast path: whole string is valid JSON
-        try:
-            data = json.loads(text)
-            if isinstance(data, dict) and "action" in data:
-                return data
-        except json.JSONDecodeError:
-            pass
+        def _loads_relaxed(candidate: str) -> dict | None:
+            for s in (candidate, re.sub(r",(\s*[}\]])", r"\1", candidate)):
+                try:
+                    data = json.loads(s)
+                    if isinstance(data, dict) and ("action" in data or "decision" in data):
+                        return data
+                except json.JSONDecodeError:
+                    pass
+            return None
 
-        # Scan for the first valid JSON object with an "action" key
+        # Fast path: whole string (or repaired trailing-comma JSON) is valid
+        direct = _loads_relaxed(text)
+        if direct is not None:
+            return direct
+
+        # Scan for the first valid JSON object with an "action" or "decision" key
         from json import JSONDecoder
         decoder = JSONDecoder()
         n = len(text)
         for i in range(n):
             if text[i] != "{":
                 continue
+            cleaned = re.sub(r",(\s*[}\]])", r"\1", text[i:])
             try:
-                obj, _end = decoder.raw_decode(text[i:])
+                obj, _end = decoder.raw_decode(cleaned)
             except json.JSONDecodeError:
                 continue
-            if isinstance(obj, dict) and "action" in obj:
+            if isinstance(obj, dict) and ("action" in obj or "decision" in obj):
                 return obj
         return None
+
+    def _needs_reflection(self, step: int, scratchpad: list[dict]) -> bool:
+        """Skip redundant per-step _reflect LLM calls unless errors/loops/periodic audit trigger."""
+        if step >= self.max_steps or not scratchpad:
+            return False
+        last = scratchpad[-1]
+        obs = last.get("observation") or {}
+        if isinstance(obs, dict) and obs.get("error"):
+            return True
+        if len(scratchpad) >= 2:
+            prev = scratchpad[-2]
+            if prev.get("action") == last.get("action") and prev.get("args") == last.get("args"):
+                return True
+        return step >= 3 and step % 3 == 0
 
     def _reflect(self, goal: str, scratchpad: list[dict]) -> str:
         prompt = build_reflection_prompt(goal, scratchpad)

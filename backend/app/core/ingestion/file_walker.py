@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import re
 from datetime import datetime
+import os
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -129,18 +130,19 @@ def walk_repository(
     """
     repo_path = Path(repo_path)
     include_patterns = include_patterns or []
-    base_excludes = list(exclude_patterns or DEFAULT_EXCLUDES)
+    # FIX-UI-13: caller patterns are ADDED to the defaults. Previously any
+    # caller-supplied exclude replaced DEFAULT_EXCLUDES, so excluding one
+    # folder silently re-enabled .git/, node_modules/, .venv/ indexing.
+    base_excludes = list(DEFAULT_EXCLUDES) + list(exclude_patterns or [])
     # Automatically load and respect .gitignore rules
     gitignore_rules = _load_gitignore_patterns(repo_path)
     all_excludes = base_excludes + gitignore_rules
     files: list[FileRecord] = []
 
-    for path in repo_path.rglob("*"):
-        if not path.is_file():
-            continue
+    for path in _iter_files(repo_path):
         relative_path = path.relative_to(repo_path).as_posix()
 
-        if any(fnmatch(relative_path, pat) for pat in all_excludes):
+        if _is_excluded(relative_path, all_excludes):
             continue
         if include_patterns and not any(fnmatch(relative_path, pat) for pat in include_patterns):
             continue
@@ -175,6 +177,33 @@ def walk_repository(
 
     logger.info(f"Walked {len(files)} files in {repo_path}")
     return files
+
+
+# Directories never worth indexing, pruned before descending (an rglob over a
+# checkout with .git/ or a virtualenv walked tens of thousands of files first).
+PRUNE_DIRS = VENDORED_DIRS | {
+    ".git", ".hg", ".svn", ".scannerwork", ".mypy_cache", ".pytest_cache",
+    ".ruff_cache", ".tox", ".nox", ".idea", ".vscode", ".cache", ".next",
+    ".gradle", "target", "site-packages", ".ipynb_checkpoints",
+}
+
+
+def _iter_files(root: Path):
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in PRUNE_DIRS and not d.endswith(".egg-info"))
+        for name in sorted(filenames):
+            yield Path(dirpath) / name
+
+
+def _is_excluded(rel: str, patterns: list[str]) -> bool:
+    """fnmatch, plus any-depth matching for directory-style patterns
+    ("node_modules/**" also matches "web/node_modules/x.js")."""
+    for pat in patterns:
+        if fnmatch(rel, pat):
+            return True
+        if not pat.startswith(("*", "/")) and fnmatch(rel, "*/" + pat):
+            return True
+    return False
 
 
 def read_file_content(repo_path: str | Path, rel_path: str, sanitize: bool = True) -> tuple[str, bool]:

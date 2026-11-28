@@ -22,16 +22,25 @@ def _run_git(repo_path: Path | str, args: list[str], timeout: int = 120) -> str:
 
 
 def get_head_commit(repo_path: Path | str) -> str:
-    return _run_git(repo_path, ["rev-parse", "HEAD"]).strip()
+    try:
+        return _run_git(repo_path, ["rev-parse", "HEAD"]).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
 
 
 def get_branches(repo_path: Path | str) -> list[str]:
-    out = _run_git(repo_path, ["branch", "-a", "--format=%(refname:short)"])
+    try:
+        out = _run_git(repo_path, ["branch", "-a", "--format=%(refname:short)"])
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return []
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 def get_tags(repo_path: Path | str) -> list[str]:
-    out = _run_git(repo_path, ["tag", "--sort=-creatordate"])
+    try:
+        out = _run_git(repo_path, ["tag", "--sort=-creatordate"])
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return []
     return [line.strip() for line in out.splitlines() if line.strip()][:50]
 
 
@@ -100,16 +109,29 @@ def get_changed_files(repo_path: Path | str, since_commit: str, to_commit: str =
 
 
 def incremental_update(repo_id: str, repo_path: Path | str, last_indexed_commit: str) -> DeltaSnapshot:
-    """§4.1.5 Incremental Indexing Algorithm — verbatim logic."""
+    """§4.1.5 Incremental Indexing Algorithm — includes committed AND working-tree edits."""
     current_commit = get_head_commit(repo_path)
-    if current_commit == last_indexed_commit:
+    changed_files: list[FileChange] = []
+    if current_commit and current_commit != last_indexed_commit:
+        changed_files.extend(get_changed_files(repo_path, last_indexed_commit, current_commit))
+
+    # Merge uncommitted local modifications/additions/deletions (e.g., Improvement Lab edits).
+    wt_changes = get_working_tree_changes(repo_path)
+    merged: dict[str, FileChange] = {c.path: c for c in changed_files}
+    for wt in wt_changes:
+        prev = merged.get(wt.path)
+        if prev and prev.status == "A" and wt.status == "M":
+            continue
+        merged[wt.path] = wt
+
+    all_changes = list(merged.values())
+    if not all_changes:
         return DeltaSnapshot(repo_id=repo_id, from_commit=last_indexed_commit, to_commit=current_commit)
 
-    changed_files = get_changed_files(repo_path, last_indexed_commit, current_commit)
-    added = [f for f in changed_files if f.status == "A"]
-    modified = [f for f in changed_files if f.status == "M"]
-    deleted = [f for f in changed_files if f.status == "D"]
-    renamed = [f for f in changed_files if f.status == "R"]
+    added = [f for f in all_changes if f.status == "A"]
+    modified = [f for f in all_changes if f.status == "M"]
+    deleted = [f for f in all_changes if f.status == "D"]
+    renamed = [f for f in all_changes if f.status == "R"]
     return DeltaSnapshot(
         repo_id=repo_id, added=added, modified=modified,
         deleted=deleted, renamed=renamed,
@@ -134,3 +156,49 @@ def get_last_commit_for_file(repo_path: Path | str, file_path: str) -> CommitRec
     except ValueError:
         ts = utc_now()
     return CommitRecord(hash=parts[0], author=parts[1], author_email="", timestamp=ts, message="")
+
+
+def get_working_tree_changes(repo_path: Path | str) -> list[FileChange]:
+    """Detect uncommitted local modifications, additions, renames, and deletions.
+
+    Uses ``git status --porcelain=v1 -z`` so filenames with spaces or quotes
+    are parsed reliably and untracked non-ignored files are discovered too.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return []
+
+    tokens = proc.stdout.split("\0")
+    changes: list[FileChange] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        code = entry[:2]
+        path = entry[3:]
+        # Rename/copy entries emit an extra NUL-terminated original path token.
+        if code[0] in ("R", "C") or code[1] in ("R", "C"):
+            orig_path = tokens[idx] if idx < len(tokens) else ""
+            idx += 1
+            if orig_path:
+                changes.append(FileChange(path=orig_path.replace("\\", "/"), status="D"))
+            changes.append(FileChange(path=path.replace("\\", "/"), status="A", old_path=orig_path.replace("\\", "/") or None))
+            continue
+        if "D" in code:
+            status = "D"
+        elif code == "??" or "A" in code:
+            status = "A"
+        else:
+            status = "M"
+        changes.append(FileChange(path=path.replace("\\", "/"), status=status))
+    return changes

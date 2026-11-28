@@ -112,6 +112,8 @@ class Settings:
 
     # ---- Reranker / NLI ----------------------------------------------------
     reranker_model: str = field(default_factory=lambda: _env("RERANKER_MODEL", "ms-marco-MiniLM-L-12-v2"))
+    reranker_backend: str = field(default_factory=lambda: _env("RERANKER_BACKEND", "auto"))
+    coderankllm_model: str = field(default_factory=lambda: _env("CODERANKLLM_MODEL", "nomic-ai/CodeRankLLM"))
     nli_model: str = field(default_factory=lambda: _env("NLI_MODEL", "dleemiller/EttinX-nli-xs"))
 
     # ---- Static analysis ----------------------------------------------------
@@ -168,6 +170,12 @@ class Settings:
     # ---- Prompt injection limits (§23.9) -----------------------------------------------
     max_query_length: int = field(default_factory=lambda: _env_int("MAX_QUERY_LENGTH", 1000))
     max_context_length: int = field(default_factory=lambda: _env_int("MAX_CONTEXT_LENGTH", 50000))
+
+    # ---- Cognitive Bridge & Autonomy Dial (ICE Integration §Horizon 2) ----------------
+    ice_url: str = field(default_factory=lambda: _env("ICE_URL", "http://localhost:8001"))
+    ice_timeout: float = field(default_factory=lambda: _env_float("ICE_TIMEOUT", 8.0))
+    autonomy_level: int = field(default_factory=lambda: _env_int("AUTONOMY_LEVEL", 0))
+    auto_ingest_to_ice: bool = field(default_factory=lambda: _env("AUTO_INGEST_TO_ICE", "0") in ("1", "true", "True"))
 
     @property
     def faiss_dir(self) -> Path:

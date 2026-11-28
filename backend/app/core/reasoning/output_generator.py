@@ -69,7 +69,7 @@ def extract_citations(answer: str, evidence: list[Evidence]) -> list[Citation]:
     citations: list[Citation] = []
     seen_ids: set[str] = set()
 
-    def _make_citation(e: Evidence) -> Citation:
+    def _make_citation(e: Evidence, number: int | None = None) -> Citation:
         p = e.provenance
         lines = [line.strip() for line in e.chunk.content.strip().splitlines() if line.strip()]
         snippet = lines[0][:160] if lines else ""
@@ -81,6 +81,8 @@ def extract_citations(answer: str, evidence: list[Evidence]) -> list[Citation]:
             symbol_id=(p.symbol_id if p else e.chunk.symbol_id),
             commit_hash=(p.commit_hash if p else None),
             snippet=snippet,
+            evidence_number=number,
+            chunk_type=getattr(e.chunk, "chunk_type", None),
         )
 
     for n in _citation_numbers(answer):
@@ -88,12 +90,12 @@ def extract_citations(answer: str, evidence: list[Evidence]) -> list[Citation]:
             e = evidence[n - 1]
             if e.chunk.id not in seen_ids:
                 seen_ids.add(e.chunk.id)
-                citations.append(_make_citation(e))
+                citations.append(_make_citation(e, n))
 
     # Resilient fallback: if LLM answered without explicit [Evidence N] tags
     if not citations and evidence:
         ans_lower = answer.lower()
-        for e in evidence:
+        for idx, e in enumerate(evidence, 1):
             p = e.provenance
             fpath = p.source_file if p else e.chunk.file_path
             fname = fpath.replace("\\", "/").split("/")[-1].lower()
@@ -101,13 +103,7 @@ def extract_citations(answer: str, evidence: list[Evidence]) -> list[Citation]:
             if (fname and len(fname) > 3 and fname in ans_lower) or (sym and len(sym) > 3 and sym in ans_lower):
                 if e.chunk.id not in seen_ids:
                     seen_ids.add(e.chunk.id)
-                    citations.append(_make_citation(e))
-
-        if not citations:
-            for e in evidence[:3]:
-                if e.chunk.id not in seen_ids:
-                    seen_ids.add(e.chunk.id)
-                    citations.append(_make_citation(e))
+                    citations.append(_make_citation(e, idx))
 
     return citations
 

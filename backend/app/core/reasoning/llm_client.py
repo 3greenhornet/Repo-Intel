@@ -362,7 +362,11 @@ class LitellmProvider(BaseProvider):
             if not os.getenv("GEMINI_API_KEY") and os.getenv("GOOGLE_API_KEY"):
                 os.environ["GEMINI_API_KEY"] = os.environ["GOOGLE_API_KEY"]
             # Etch Detail 1: Enable OpenTelemetry native integration if configured
-            if os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or os.getenv("OTEL_SERVICE_NAME"):
+            # FIX-UI-06: only when the OTel SDK is installed. Otherwise LiteLLM
+            # logged a full ModuleNotFoundError traceback on every single call.
+            import importlib.util as _ilu
+            _otel_ok = _ilu.find_spec("opentelemetry") is not None and                 _ilu.find_spec("opentelemetry.sdk") is not None
+            if _otel_ok and (os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT") or os.getenv("OTEL_SERVICE_NAME")):
                 try:
                     self._litellm.success_callback = ["otel"]
                     self._litellm.failure_callback = ["otel"]
@@ -370,7 +374,13 @@ class LitellmProvider(BaseProvider):
                     pass
         except ImportError:
             raise LLMError("litellm is not installed; install litellm or use LLM_PROVIDER=openai")
-        chain = [m.strip() for m in model.split(",") if m.strip()] if model else self.DEFAULT_CHAIN
+        chain = [m.strip() for m in model.split(",") if m.strip()] if model else list(self.DEFAULT_CHAIN)
+        # Rate-limit resilience: a single configured LLM_MODEL used to REPLACE
+        # the default chain, so one 429 failed the request. The configured
+        # model(s) stay first; the other keyed providers follow as fallbacks.
+        # LLM_STRICT_MODEL=1 keeps exactly the configured list.
+        if model and os.getenv("LLM_STRICT_MODEL", "0") not in ("1", "true", "True"):
+            chain += [m for m in self.DEFAULT_CHAIN if m not in chain]
         self.chain = [m for m in chain if self._key_present(m)]
         if not self.chain:
             raise LLMError(

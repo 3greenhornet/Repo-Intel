@@ -25,6 +25,94 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+_SQL_START = re.compile(r"^\s*(SELECT|INSERT|UPDATE|DELETE|WITH|REPLACE|MERGE)\b", re.I)
+_SQL_ANY = re.compile(r"\b(SELECT\b.+\bFROM|INSERT\s+INTO|UPDATE\b.+\bSET|DELETE\s+FROM)\b", re.I | re.S)
+_DB_CALLS = {"execute", "executemany", "executescript", "fetch", "fetchrow", "fetchval",
+             "fetchall", "fetchone", "raw", "text", "read_sql", "read_sql_query", "query"}
+
+
+def _const_text(node) -> str:
+    """Literal text of a str expression (f-string literal parts, concatenations)."""
+    import ast as _ast
+
+    if isinstance(node, _ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, _ast.JoinedStr):
+        return "".join(v.value for v in node.values if isinstance(v, _ast.Constant) and isinstance(v.value, str))
+    if isinstance(node, _ast.BinOp):
+        return _const_text(node.left) + " " + _const_text(node.right)
+    return ""
+
+
+def _dynamic_sql_kind(node) -> str | None:
+    """'f-string' / '% formatting' / 'concatenation' / '.format()' when `node`
+    builds SQL text from non-literal values, else None."""
+    import ast as _ast
+
+    if isinstance(node, _ast.JoinedStr) and any(isinstance(v, _ast.FormattedValue) for v in node.values):
+        kind = "f-string"
+    elif isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Mod) and _const_text(node.left):
+        kind = "% formatting"
+    elif isinstance(node, _ast.BinOp) and isinstance(node.op, _ast.Add) and not (
+            isinstance(node.left, _ast.Constant) and isinstance(node.right, _ast.Constant)):
+        kind = "concatenation"
+    elif (isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute)
+          and node.func.attr == "format" and _const_text(node.func.value)):
+        return "format" if (_SQL_START.search(_const_text(node.func.value))
+                            or _SQL_ANY.search(_const_text(node.func.value))) else None
+    else:
+        return None
+    text = _const_text(node)
+    return kind if (_SQL_START.search(text) or _SQL_ANY.search(text)) else None
+
+
+def python_sql_injection_findings(file, source: str, tool: str) -> list:
+    """FIX-UI-16 — AST rule (cf. Bandit B608): SQL text built with f-strings,
+    %-formatting, concatenation or .format() and passed to a DB call
+    (execute/fetch*/text/read_sql...) either directly or via a local variable
+    in the same function. Parameterised queries ($1 / ? / %s with params)
+    are not flagged. Severity 'major': dynamic SQL is a review item; it is
+    only an injection if user input reaches the interpolated value."""
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(source)
+    except SyntaxError:
+        return []
+    out = []
+    scopes = [n for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))] + [tree]
+    seen: set = set()
+    for scope in scopes:
+        dynamic_vars: dict = {}
+        body_nodes = list(_ast.walk(scope))
+        for n in body_nodes:
+            if isinstance(n, _ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], _ast.Name):
+                kind = _dynamic_sql_kind(n.value)
+                if kind:
+                    dynamic_vars[n.targets[0].id] = kind
+        for n in body_nodes:
+            if not (isinstance(n, _ast.Call) and n.args):
+                continue
+            fname = n.func.attr if isinstance(n.func, _ast.Attribute) else (
+                n.func.id if isinstance(n.func, _ast.Name) else "")
+            if fname not in _DB_CALLS:
+                continue
+            arg = n.args[0]
+            kind = _dynamic_sql_kind(arg) or (dynamic_vars.get(arg.id) if isinstance(arg, _ast.Name) else None)
+            if not kind or (n.lineno, fname) in seen:
+                continue
+            seen.add((n.lineno, fname))
+            out.append(Finding(
+                tool=tool, rule_id="repointel:security/sql-string-concat",
+                message=(f"SQL built with {kind} is passed to {fname}(). If any interpolated value can "
+                         "come from user input this is an injection risk; pass values as query "
+                         "parameters ($1 / ? / %s) and keep only trusted identifiers in the text."),
+                severity="major", finding_type="vulnerability", file_path=file.path,
+                line_start=n.lineno, line_end=getattr(n, "end_lineno", n.lineno),
+            ))
+    return out
+
+
 SATD_PATTERNS = [
     (re.compile(r"TODO\(?([\w\- ]*)\)?", re.I), "TODO"),
     (re.compile(r"FIXME", re.I), "FIXME"),
@@ -35,7 +123,10 @@ SATD_PATTERNS = [
 
 SECURITY_RULES = [
     ("repointel:security/sql-string-concat",
-     re.compile(r"(SELECT|INSERT|UPDATE|DELETE).{0,80}?[%f].{0,80}?(FROM|INTO|SET|WHERE|VALUES)", re.I | re.S),
+     # FIX-UI-16: the old class "[%f]" + re.I matched the letter F of FROM,
+     # flagging virtually every SQL string (incl. parameterised $1 queries).
+     re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE)\b.{0,120}?"
+                r"(%s|%d|%\(|\$\{|\"\s*\+|\+\s*\"|'\s*\+|\+\s*'|\.format\()", re.I),
      "critical", "vulnerability",
      "Possible SQL injection: SQL query built via string concatenation/formatting. Use parameterized queries."),
     ("repointel:security/eval-usage",
@@ -120,9 +211,9 @@ class BuiltinAnalyzer:
         if HAS_AST_GREP:
             try:
                 findings = self._ast_grep_rules(file, source)
+                findings.extend(python_sql_injection_findings(file, source, self.name))
                 findings.extend(self._regex_rules(file, lines, [
                     r for r in SECURITY_RULES if r[0] in (
-                        "repointel:security/sql-string-concat",
                         "repointel:security/hardcoded-secret",
                         "repointel:security/weak-hash",
                     )
@@ -134,9 +225,9 @@ class BuiltinAnalyzer:
         # 2. Try Python AST walker (Standard library, 100% accurate, zero dependency)
         try:
             findings = self._python_ast_rules(file, source)
+            findings.extend(python_sql_injection_findings(file, source, self.name))
             findings.extend(self._regex_rules(file, lines, [
                 r for r in SECURITY_RULES if r[0] in (
-                    "repointel:security/sql-string-concat",
                     "repointel:security/hardcoded-secret",
                     "repointel:security/weak-hash",
                 )

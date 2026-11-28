@@ -14,6 +14,7 @@ Rules:
 - Output ONLY valid JSON, no prose, no markdown fences.
 - Never repeat the same (action, args) pair on two consecutive turns.
 - Use evidence IDs from previous search_code results when calling check_relations.
+- For architectural questions, onboarding, or refactoring, consult ICE tools (get_project_goals, consult_learn_harness, or get_socratic_guidance) to align with design invariants and Socratic pedagogy.
 - When you have enough evidence to answer the goal, call finish with a full report.
 - Every claim in the final report must cite file:line (e.g. demo_shop/auth.py:22-28).
 

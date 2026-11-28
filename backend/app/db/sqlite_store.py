@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import uuid
@@ -172,6 +173,16 @@ CREATE TABLE IF NOT EXISTS query_logs (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_query_logs_repo ON query_logs(repo_id);
+-- FIX-UI-14: user triage (dismiss / accept-risk) keyed by a fingerprint that
+-- survives re-indexing (findings are deleted and re-created on each build).
+CREATE TABLE IF NOT EXISTS finding_triage (
+  repo_id TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  status TEXT NOT NULL,
+  reason TEXT,
+  updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (repo_id, fingerprint)
+);
 """
 
 
@@ -180,6 +191,13 @@ def _qpred_id(repo_id: str, file_path: str, prediction_type: str) -> str:
     return hashlib.sha1(
         f"{repo_id}|{file_path}|{prediction_type}".encode()).hexdigest()[:32]
 
+
+
+def repo_display_name(repo_url: str, repo_id: str = "") -> str:
+    """Last path segment of a repo URL or local path, on any OS (FIX-UI-02:
+    Windows paths were split on '/' only, so the name was the full path)."""
+    tail = re.split(r"[\\/]", (repo_url or "").rstrip("/\\"))[-1].removesuffix(".git")
+    return tail or (repo_id[:8] if repo_id else "repository")
 
 class SQLiteDatabase:
     """Embedded relational store implementing the documented FindingsStore API.
@@ -240,11 +258,11 @@ class SQLiteDatabase:
                           status: str = "indexing") -> None:
         """FIX-013: status is a parameter — 'indexing' while building, then
         flipped to 'ready' only after all writes commit."""
-        name = snapshot.repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git") or snapshot.repo_id[:8]
+        name = repo_display_name(snapshot.repo_url, snapshot.repo_id)
         self.conn.execute(
             """INSERT INTO repositories (id, url, name, branch, last_indexed_commit, last_indexed_at, status, stats)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-               ON CONFLICT(id) DO UPDATE SET last_indexed_commit=excluded.last_indexed_commit,
+               ON CONFLICT(id) DO UPDATE SET name=excluded.name, last_indexed_commit=excluded.last_indexed_commit,
                last_indexed_at=excluded.last_indexed_at, status=excluded.status, stats=excluded.stats,
                updated_at=CURRENT_TIMESTAMP""",
             (snapshot.repo_id, snapshot.repo_url, name, snapshot.branch,
@@ -306,6 +324,50 @@ class SQLiteDatabase:
         cur = self.conn.execute("DELETE FROM findings WHERE repo_id = ?", (repo_id,))
         self.conn.commit()
         return cur.rowcount
+
+    _REPO_TABLES = ("findings", "files", "quality_predictions", "commits", "issues",
+                    "pull_requests", "documents", "investigation_records", "query_logs",
+                    "finding_triage")
+
+    TRIAGE_STATUSES = ("dismissed", "accepted_risk", "open")
+
+    def set_triage(self, repo_id: str, fingerprint: str, status: str, reason: str = "") -> dict:
+        if status not in self.TRIAGE_STATUSES:
+            raise ValueError(f"status must be one of {self.TRIAGE_STATUSES}")
+        with self.conn:
+            if status == "open":
+                self.conn.execute("DELETE FROM finding_triage WHERE repo_id = ? AND fingerprint = ?",
+                                  (repo_id, fingerprint))
+            else:
+                self.conn.execute(
+                    """INSERT INTO finding_triage (repo_id, fingerprint, status, reason, updated_at)
+                       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                       ON CONFLICT(repo_id, fingerprint) DO UPDATE SET status=excluded.status,
+                       reason=excluded.reason, updated_at=CURRENT_TIMESTAMP""",
+                    (repo_id, fingerprint, status, (reason or "")[:500]))
+        return {"repo_id": repo_id, "fingerprint": fingerprint, "status": status, "reason": reason}
+
+    def get_triage(self, repo_id: str) -> dict[str, dict]:
+        rows = self.conn.execute(
+            "SELECT fingerprint, status, reason, updated_at FROM finding_triage WHERE repo_id = ?",
+            (repo_id,)).fetchall()
+        return {r["fingerprint"]: dict(r) for r in rows}
+
+    def delete_repository(self, repo_id: str) -> dict:
+        """Delete every row that belongs to a repository in one transaction
+        (FIX-UI-12). Returns per-table row counts."""
+        counts: dict[str, int] = {}
+        with self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM finding_correlations WHERE finding_id IN "
+                "(SELECT id FROM findings WHERE repo_id = ?)", (repo_id,))
+            counts["finding_correlations"] = cur.rowcount
+            for table in self._REPO_TABLES:
+                cur = self.conn.execute(f"DELETE FROM {table} WHERE repo_id = ?", (repo_id,))
+                counts[table] = cur.rowcount
+            cur = self.conn.execute("DELETE FROM repositories WHERE id = ?", (repo_id,))
+            counts["repositories"] = cur.rowcount
+        return counts
 
     def delete_findings_by_files(self, repo_id: str, file_paths: list[str]) -> int:
         """FIX-012: incremental updates delete findings for touched files only."""
@@ -405,6 +467,65 @@ class SQLiteDatabase:
             (repo_id, file_path)).fetchall()
         return [dict(r) for r in rows]
 
+    def risk_overview(self, repo_id: str, limit: int = 20) -> list[dict]:
+        """Per-file predicted risk (defect / technical-debt probabilities from
+        the quality model) joined with open-finding counts, riskiest first."""
+        rows = self.conn.execute(
+            """SELECT file_path, prediction_type, probability, confidence, model_version, features
+               FROM quality_predictions WHERE repo_id = ?""", (repo_id,)).fetchall()
+        files: dict[str, dict] = {}
+        for r in rows:
+            f = files.setdefault(r["file_path"], {"file_path": r["file_path"], "predictions": {},
+                                                  "model_version": r["model_version"], "features": {}})
+            f["predictions"][r["prediction_type"]] = round(float(r["probability"] or 0.0), 4)
+            if not f["features"] and r["features"]:
+                try:
+                    f["features"] = json.loads(r["features"])
+                except (TypeError, ValueError):
+                    f["features"] = {}
+        counts = self.conn.execute(
+            """SELECT file_path, count(*) AS n,
+                      sum(CASE WHEN severity IN ('blocker','critical') THEN 1 ELSE 0 END) AS crit
+               FROM findings WHERE repo_id = ? GROUP BY file_path""", (repo_id,)).fetchall()
+        for c in counts:
+            if c["file_path"] in files:
+                files[c["file_path"]]["findings"] = c["n"]
+                files[c["file_path"]]["critical_findings"] = c["crit"]
+        out = list(files.values())
+        for f in out:
+            f.setdefault("findings", 0)
+            f.setdefault("critical_findings", 0)
+            f["risk"] = max(f["predictions"].values()) if f["predictions"] else 0.0
+        out.sort(key=lambda f: (-f["risk"], -f["findings"], f["file_path"]))
+        return out[:max(1, limit)]
+
+    def code_loc(self, repo_id: str) -> int:
+        """Lines of code: the quality model's per-file 'loc' feature when
+        available, otherwise an estimate from code-file sizes (~40 bytes/line)."""
+        rows = self.conn.execute(
+            "SELECT file_path, max(features) AS f FROM quality_predictions WHERE repo_id = ? GROUP BY file_path",
+            (repo_id,)).fetchall()
+        total = 0
+        for r in rows:
+            try:
+                total += int(float(json.loads(r["f"] or "{}").get("loc", 0)))
+            except (TypeError, ValueError):
+                pass
+        if total:
+            return total
+        row = self.conn.execute(
+            "SELECT coalesce(sum(size_bytes), 0) FROM files WHERE repo_id = ? AND category IN ('code','tests')",
+            (repo_id,)).fetchone()
+        return int((row[0] or 0) / 40)
+
+    def recent_queries(self, repo_id: str, limit: int = 20) -> list[dict]:
+        rows = self.conn.execute(
+            """SELECT id, query, substr(answer, 1, 280) AS answer_preview, confidence, grounded,
+                      iterations, elapsed_seconds, created_at
+               FROM query_logs WHERE repo_id = ? ORDER BY created_at DESC LIMIT ?""",
+            (repo_id, max(1, min(limit, 200)))).fetchall()
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------ commits/issues
     def store_commits(self, repo_id: str, commits) -> None:
         self.conn.executemany(
@@ -479,3 +600,121 @@ class SQLiteDatabase:
             "SELECT COUNT(*) as n, AVG(elapsed_seconds) as avg_latency, AVG(confidence) as avg_conf"
             " FROM query_logs").fetchone()
         return dict(row) if row else {}
+
+    # ------------------------------------------------------------ embedding cache & file state
+    def _ensure_embedding_cache_table(self) -> None:
+        if getattr(self, "_emb_cache_ready", False):
+            return
+        with self.conn:
+            self.conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                    content_hash TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    dim INTEGER NOT NULL,
+                    vector BLOB NOT NULL,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (content_hash, model_name, dim)
+                )
+                """
+            )
+        self._emb_cache_ready = True
+
+    def get_cached_embeddings(
+        self,
+        content_hashes: list[str],
+        model_name: str,
+        dim: int | None = None,
+    ) -> dict[str, list[float]]:
+        """Fetch content-addressed chunk embeddings keyed by (content_hash, model_name[, dim])."""
+        if not content_hashes:
+            return {}
+        self._ensure_embedding_cache_table()
+        import numpy as np
+
+        unique_hashes = list(dict.fromkeys(h for h in content_hashes if h))
+        out: dict[str, list[float]] = {}
+        batch_size = 400
+        for i in range(0, len(unique_hashes), batch_size):
+            batch = unique_hashes[i : i + batch_size]
+            placeholders = ",".join("?" for _ in batch)
+            sql = (
+                f"SELECT content_hash, dim, vector FROM chunk_embeddings "
+                f"WHERE model_name = ? AND content_hash IN ({placeholders})"
+            )
+            params: list[Any] = [model_name, *batch]
+            if dim is not None:
+                sql += " AND dim = ?"
+                params.append(int(dim))
+            for row in self.conn.execute(sql, tuple(params)).fetchall():
+                try:
+                    vec = np.frombuffer(row["vector"], dtype=np.float32)
+                    if len(vec) == int(row["dim"]):
+                        out[row["content_hash"]] = vec.tolist()
+                except Exception:
+                    continue
+        return out
+
+    def store_cached_embeddings(
+        self,
+        entries: list[tuple[str, str, int, Any]],
+    ) -> None:
+        """Persist content-addressed float32 embeddings in SQLite for incremental reuse."""
+        if not entries:
+            return
+        self._ensure_embedding_cache_table()
+        import numpy as np
+
+        rows = []
+        for content_hash, model_name, dim, vector in entries:
+            if not content_hash or vector is None:
+                continue
+            arr = np.asarray(vector, dtype=np.float32)
+            rows.append((content_hash, model_name, int(dim or len(arr)), arr.tobytes()))
+        if not rows:
+            return
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT OR REPLACE INTO chunk_embeddings
+                    (content_hash, model_name, dim, vector, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                """,
+                rows,
+            )
+
+    def get_indexed_file_hashes(self, repo_id: str) -> dict[str, tuple[str, int]]:
+        """Return {relative_path: (content_hash, size_bytes)} stored for repo_id."""
+        rows = self.conn.execute(
+            "SELECT path, content_hash, size_bytes FROM files WHERE repo_id = ?",
+            (repo_id,),
+        ).fetchall()
+        return {
+            r["path"]: (r["content_hash"] or "", int(r["size_bytes"] or 0))
+            for r in rows
+        }
+
+    def upsert_files(self, repo_id: str, files) -> None:
+        """Insert or update changed files without wiping untouched repository files."""
+        if not files:
+            return
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO files (id, repo_id, path, language, category, size_bytes, content_hash)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (str(uuid.uuid4()), repo_id, f.path, f.language, f.category, f.size_bytes, f.content_hash)
+                    for f in files
+                ],
+            )
+
+    def delete_files_by_paths(self, repo_id: str, paths: list[str]) -> None:
+        """Delete file metadata rows for removed/renamed paths."""
+        if not paths:
+            return
+        with self.conn:
+            for p in paths:
+                self.conn.execute(
+                    "DELETE FROM files WHERE repo_id = ? AND path = ?",
+                    (repo_id, p),
+                )

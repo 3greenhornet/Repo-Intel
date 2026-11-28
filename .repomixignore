@@ -1,28 +1,52 @@
-repomix-output.xml
+# Repomix Ignore Patterns
 
-# Previously generated outputs
-repomix-output.xml
+# Repomix output bundles and snapshots (prevents recursive / redundant inclusion)
+*repomix*
+*-repomix.md
+*.repomix.md
+*.repomix.xml
+*.repomix.json
+repomix-output.*
 repointel-full-codebase.md
+icenov16-repomix.md
+repo intel's repomix-output.xml
+*.repomix*
 
-# Logs and generated data
+# Logs, databases and local state
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+data/
 *.log
 *.jsonl
 *.xml
 *.txt
-profiles/**
+*.pkl
 outputs/**
-logs/**
+profiles/**
 baseline/baseline_events/**
 
-# Environment and backups
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & compiled files
+__pycache__/
+*.pyc
+*.py[cod]
+
+# Test & lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS and version control
+.git/
+.vs/
+.DS_Store
+Thumbs.db
 .env
-backup_*.sql
-
-# Python and Git clutter
-__pycache__/**
-.venv/**
-venv/**
-.git/**
-bundle.py
-
-repointel-full-codebase.md
+.env.*
+!.env.example

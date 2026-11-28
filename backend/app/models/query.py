@@ -39,6 +39,10 @@ class Citation:
     symbol_id: Optional[str] = None
     commit_hash: Optional[str] = None
     snippet: str = ""
+    # FIX-UI-09: the N in the answer's "[Evidence N]", so a UI can link each
+    # inline reference to its source (citations are a de-duplicated subset).
+    evidence_number: Optional[int] = None
+    chunk_type: Optional[str] = None
 
 
 @dataclass(frozen=True)  # FIX-051: post-construction mutation is forbidden
@@ -80,6 +84,8 @@ class QueryResponse:
                     "symbol_id": c.symbol_id,
                     "commit_hash": c.commit_hash,
                     "snippet": c.snippet[:200],
+                    "evidence_number": c.evidence_number,
+                    "chunk_type": c.chunk_type,
                 }
                 for c in self.citations
             ],
