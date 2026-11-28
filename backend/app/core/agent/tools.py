@@ -111,9 +111,19 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+def agent_tests_enabled() -> bool:
+    """run_targeted_tests executes the repository's own code (conftest.py,
+    imports, fixtures). Off unless AGENT_RUN_TESTS=1 (FIX-SEC-01)."""
+    import os
+
+    return os.getenv("AGENT_RUN_TESTS", "0").strip().lower() in ("1", "true", "yes")
+
+
 def render_tool_list() -> str:
     lines = []
     for t in TOOL_SCHEMAS:
+        if t["name"] == "run_targeted_tests" and not agent_tests_enabled():
+            continue
         params = ", ".join(f"{k}: {v}" for k, v in t["params"].items()) or "none"
         lines.append(f"- {t['name']}({params}): {t['description']}")
     return "\n".join(lines)
@@ -530,10 +540,23 @@ class ToolExecutor:
         import sys
         from pathlib import Path
 
+        import os
+        import shutil
+        import tempfile
+
+        if not agent_tests_enabled():
+            return {"passed": False, "error": "run_targeted_tests is disabled (set AGENT_RUN_TESTS=1 to allow "
+                    "the agent to execute this repository's tests)"}
         root = self._resolve_repo_root(repo_id)
         if root is None:
             return {"passed": False, "error": "Repository root not available on local disk"}
-        cmd = [sys.executable, "-m", "pytest", "-q", "--tb=short"]
+        rec = self.phase1.db.get_repository(repo_id) if hasattr(self.phase1, "db") else None
+        url = str((rec or {}).get("url") or "")
+        if url.lower().startswith(("http://", "https://", "git@")) and os.getenv(
+                "AGENT_RUN_TESTS_REMOTE", "0").strip().lower() not in ("1", "true", "yes"):
+            return {"passed": False, "error": "refusing to execute code from a repository cloned from a remote URL "
+                    "(set AGENT_RUN_TESTS_REMOTE=1 if you trust it)"}
+        cmd = [sys.executable, "-m", "pytest", "-q", "--tb=short", "-p", "no:cacheprovider"]
         if test_path.strip():
             clean = test_path.strip().lstrip("/\\")
             cand = (root / Path(clean)).resolve()
@@ -544,12 +567,26 @@ class ToolExecutor:
             cmd.append(str(cand))
         if keyword.strip():
             cmd.extend(["-k", keyword.strip()[:120]])
+        # Run in a throw-away copy with a scrubbed environment: the tests cannot
+        # modify the repository and never see API keys or tokens.
+        keep = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
+                "HOME", "USERPROFILE", "LANG", "LC_ALL", "PYTHONIOENCODING")
+        env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+        env.update({"PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"})
+        skip = shutil.ignore_patterns(".git", ".venv", "venv", "node_modules", "__pycache__", ".tox",
+                                      ".mypy_cache", ".ruff_cache", "data", "*.db", ".env", ".env.*")
+        work = tempfile.mkdtemp(prefix="ri-agent-tests-")
         try:
+            sandbox = Path(work) / "repo"
+            shutil.copytree(root, sandbox, ignore=skip)
+            cmd = [str(sandbox / Path(c).relative_to(root)) if c.startswith(str(root)) else c for c in cmd]
             proc = subprocess.run(
                 cmd,
-                cwd=str(root),
+                cwd=str(sandbox),
                 capture_output=True,
                 text=True,
+                env=env,
+                stdin=subprocess.DEVNULL,
                 timeout=max(5, min(int(timeout), 120)),
             )
             out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
@@ -562,3 +599,5 @@ class ToolExecutor:
             return {"passed": False, "error": f"pytest timed out after {timeout}s"}
         except Exception as exc:
             return {"passed": False, "error": str(exc)[:200]}
+        finally:
+            shutil.rmtree(work, ignore_errors=True)

@@ -24,6 +24,40 @@ from app.utils.logger import get_logger
 logger = get_logger(__name__)
 
 
+
+# --- local model fallback (Ollama) -------------------------------------------
+_LOCAL_PROBE: dict = {}
+
+
+def local_llm_model() -> "str | None":
+    """The local Ollama model, appended as the LAST fallback when the server
+    answers on OLLAMA_API_BASE (default: the workspace instance on :11435).
+    LOCAL_LLM_FALLBACK=0 disables it. Probed once per minute, so a stopped
+    Ollama costs a 0.3 s connect attempt, not a request timeout."""
+    import os
+    import socket
+    import time
+    from urllib.parse import urlparse
+
+    if os.getenv("LOCAL_LLM_FALLBACK", "1").strip().lower() in ("0", "false", "no"):
+        return None
+    model = os.getenv("LOCAL_LLM_MODEL", "ollama_chat/qwen2.5:3b").strip()
+    base = os.getenv("OLLAMA_API_BASE", "http://127.0.0.1:11435").strip()
+    now = time.monotonic()
+    hit = _LOCAL_PROBE.get(base)
+    if hit is None or now - hit[0] > 60:
+        u = urlparse(base)
+        try:
+            with socket.create_connection((u.hostname or "127.0.0.1", u.port or 11434), timeout=0.3):
+                ok = True
+        except OSError:
+            ok = False
+        _LOCAL_PROBE[base] = hit = (now, ok)
+    if not hit[1]:
+        return None
+    os.environ.setdefault("OLLAMA_API_BASE", base)  # LiteLLM reads it for ollama/* models
+    return model
+
 class LLMError(Exception):
     pass
 
@@ -343,12 +377,15 @@ class LitellmProvider(BaseProvider):
     name = "litellm"
     supports_streaming = True
 
+    # Same providers as ICE (case_engine/llm.py) in a rotated order, so the
+    # two services do not hit the same provider's rate limit at the same
+    # position of their chains. The local model is always last.
     DEFAULT_CHAIN = [
         "openrouter/meta-llama/llama-3.3-70b-instruct",
         "groq/openai/gpt-oss-120b",
-        "groq/openai/gpt-oss-20b",
         "gemini/gemini-2.5-flash",
         "mistral/mistral-small-latest",
+        "groq/openai/gpt-oss-20b",
     ]
 
     def __init__(self, model: str = "") -> None:
@@ -382,6 +419,9 @@ class LitellmProvider(BaseProvider):
         if model and os.getenv("LLM_STRICT_MODEL", "0") not in ("1", "true", "True"):
             chain += [m for m in self.DEFAULT_CHAIN if m not in chain]
         self.chain = [m for m in chain if self._key_present(m)]
+        local = local_llm_model()
+        if local and local not in self.chain:
+            self.chain.append(local)
         if not self.chain:
             raise LLMError(
                 "No LLM provider configured. Set one of: GROQ_API_KEY, "
@@ -393,6 +433,8 @@ class LitellmProvider(BaseProvider):
     def _key_present(model: str) -> bool:
         import os
         provider = model.split("/", 1)[0]
+        if provider in ("ollama", "ollama_chat"):
+            return local_llm_model() is not None
         if provider == "gemini":
             return bool(os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip())
         env_map = {

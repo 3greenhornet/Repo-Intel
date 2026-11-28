@@ -803,6 +803,13 @@ class IceClient:
         status, body = self._request("POST", f"/cases/{case_id}/goals", json_body=payload)
         return self._ok(status, body, "goal creation")
 
+    def set_goal_status(self, goal_id: str, status: str, note: str = "") -> Dict[str, Any]:
+        """satisfied / abandoned / active / exploring — ICE keeps the goal in its
+        history (no hard delete); abandoned goals drop out of active lists."""
+        status_code, body = self._request("POST", f"/goals/{goal_id}/status",
+                                          json_body={"status": status, "decided_by": "user", "note": note})
+        return self._ok(status_code, body, "goal status")
+
     def sync_goal_maturity(self, goal_id: str, repo: Optional[str]) -> Dict[str, Any]:
         status, body = self._request("POST", f"/goals/{goal_id}/maturity/sync",
                                      params={"repo": repo}, timeout=max(self.timeout, 60.0))

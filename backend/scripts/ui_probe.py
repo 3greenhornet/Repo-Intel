@@ -135,26 +135,62 @@ def probe_live_url(base_url: str) -> dict[str, Any]:
 
     playwright_status = "skipped (not installed)"
     try:
+        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH",
+                              str(Path(__file__).resolve().parents[3] / ".cache" / "ms-playwright"))
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            page = browser.new_page()
-            console_errors: list[str] = []
-            page.on("pageerror", lambda err: console_errors.append(str(err)))
-            page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
-            page.goto(base, wait_until="networkidle")
-            checks["dom_title"] = page.title()
-            checks["nav_links"] = page.locator("#nav a").count()
-            if console_errors:
-                failures.extend(f"Console/Page error: {e}" for e in console_errors)
-            browser.close()
-            playwright_status = "passed"
-    except Exception as exc:
+        pages_checked = _walk_pages(sync_playwright, base, failures)
+        checks["pages_checked"] = pages_checked
+        playwright_status = "passed" if not any(f.startswith("[ui]") for f in failures) else "failed"
+    except ImportError as exc:
         playwright_status = f"skipped ({exc})"
 
     checks["playwright"] = playwright_status
     return {"ok": not failures, "failures": failures, "checks": checks}
+
+
+_GLITCH_RE = re.compile(r"\b(undefined|NaN)\b|\[object Object\]")
+
+
+def _walk_pages(sync_playwright, base: str, failures: list[str]) -> list[dict]:
+    """Open every page linked from the navigation in headless Chromium and
+    record console errors, uncaught exceptions, failed API calls (>= 500)
+    and text glitches a user would see ("undefined", "NaN", "[object Object]")."""
+    out: list[dict] = []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1440, "height": 900})
+        errors: list[str] = []
+        page.on("pageerror", lambda err: errors.append(f"pageerror: {err}"))
+        page.on("console", lambda msg: errors.append(f"console: {msg.text}") if msg.type == "error" else None)
+        page.on("response", lambda r: errors.append(f"HTTP {r.status} {r.url}")
+                if r.status >= 500 and "/api/" in r.url else None)
+        page.goto(base, wait_until="load")
+        page.wait_for_selector("#nav a", timeout=30000)
+        hrefs = [h for h in page.eval_on_selector_all("#nav a", "els => els.map(e => e.getAttribute('href'))")
+                 if h and h.startswith("#/")]
+        for href in hrefs:
+            errors.clear()
+            page.goto(f"{base}/{href}", wait_until="load")
+            # the dashboard polls, so "network idle" never happens: wait until the
+            # page's skeleton placeholders are gone (rendered or errored), max 60 s
+            try:
+                page.wait_for_function(
+                    "() => { const v = document.querySelector('#view');"
+                    " return v && !v.querySelector('.skeleton') && v.innerText.trim().length > 0; }",
+                    timeout=60000)
+            except Exception:
+                errors.append("page did not finish rendering within 60 s")
+            text = page.inner_text("#view") if page.locator("#view").count() else page.inner_text("body")
+            glitches = sorted({m.group(0) for m in _GLITCH_RE.finditer(text)})
+            row = {"page": href, "errors": list(errors), "glitches": glitches, "chars": len(text)}
+            out.append(row)
+            for e in errors:
+                failures.append(f"[ui] {href}: {e[:200]}")
+            if glitches:
+                failures.append(f"[ui] {href}: visible text contains {glitches}")
+        browser.close()
+    return out
 
 
 def main() -> int:

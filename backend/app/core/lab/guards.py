@@ -188,55 +188,69 @@ def analyzer_delta(path: str, before: str | None, after: str) -> list[dict]:
     return []
 
 
-def _check_anti_goodhart(changes: dict[str, tuple[str | None, str]]) -> list[dict]:
-    """Prevent self-modifying patches from weakening guards, rules, or eval/test gates."""
-    issues: list[dict] = []
-    norm_paths = [p.replace("\\", "/") for p in changes]
-    protected_hits = [
-        p for p in norm_paths
-        if p.endswith(("guards.py", "AGENTS.md", "CLAUDE.md"))
-        or "/benchmark/" in f"/{p}"
-        or "/tests/eval/" in f"/{p}"
-        or p.endswith("cross_domain_cases.json")
-    ]
-    non_protected = [p for p in norm_paths if p not in protected_hits]
-    if protected_hits and non_protected:
-        issues.append({
-            "guard": "anti_goodhart",
-            "blocking": True,
-            "file": protected_hits[0],
-            "detail": (
-                f"Cannot modify protected guard/rule/benchmark file '{protected_hits[0]}' "
-                "in the same proposal as target code changes."
-            ),
-        })
+_PROTECTED_SUFFIXES = ("guards.py", "AGENTS.md", "CLAUDE.md", "cross_domain_cases.json")
+_SKIP_MARKERS = re.compile(
+    r"(?:pytest\.skip|@pytest\.mark\.(?:skip|skipif|xfail)|@unittest\.skip\w*|pytest\.xfail)(?![A-Za-z_])")
 
-    for norm, (before, after) in changes.items():
-        np = norm.replace("\\", "/")
-        if before is None:
+
+def _test_strength(src: str) -> dict | None:
+    """Per-file assertion profile from the AST: real assertions (excluding
+    always-true ones), trivial ones (assert True / assert 1), pytest.raises /
+    self.assert* calls, and skip/xfail markers. None if the file does not parse."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    real, trivial, checks = [], 0, 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert):
+            t = node.test
+            if isinstance(t, ast.Constant) and bool(t.value):
+                trivial += 1
+            elif (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], (ast.Eq, ast.Is))
+                  and ast.dump(t.left) == ast.dump(t.comparators[0])):
+                trivial += 1          # assert x == x
+            else:
+                real.append(ast.unparse(t))
+        elif isinstance(node, ast.Call):
+            fn = node.func
+            name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", "")
+            if name == "raises" or name.startswith("assert"):
+                checks += 1
+    return {"real": real, "trivial": trivial, "checks": checks, "skips": len(_SKIP_MARKERS.findall(src))}
+
+
+def _check_anti_goodhart(changes: dict[str, tuple[str | None, str]]) -> list[dict]:
+    """Block patches that make the evaluation easier instead of the code better
+    (Goodhart's law): any edit of the guard/rule/benchmark files, and any test
+    change that removes or trivialises assertions, or adds skip/xfail."""
+    issues: list[dict] = []
+    for path, (before, after) in changes.items():
+        np = path.replace("\\", "/")
+        if (np.endswith(_PROTECTED_SUFFIXES) or "/benchmark/" in f"/{np}" or "/tests/eval/" in f"/{np}"):
+            issues.append({"guard": "anti_goodhart", "blocking": True, "file": np,
+                           "detail": f"'{np}' defines how changes are judged; the lab never edits it "
+                                     "(change it by hand)."})
             continue
-        is_test = (
-            "/tests/" in f"/{np}"
-            or Path(np).name.startswith("test_")
-            or np.endswith("guards.py")
-        )
-        if not is_test:
+        is_test = "/tests/" in f"/{np}" or Path(np).name.startswith("test_") or np.endswith("_test.py")
+        if not is_test or before is None or not np.endswith(".py"):
             continue
-        before_asserts = len(re.findall(r"^\s*assert\b", before, re.MULTILINE))
-        after_asserts = len(re.findall(r"^\s*assert\b", after, re.MULTILINE))
-        added_skip = (
-            "pytest.skip" in after and "pytest.skip" not in before
-        ) or ("@unittest.skip" in after and "@unittest.skip" not in before)
-        if added_skip or (before_asserts >= 2 and after_asserts < before_asserts):
-            issues.append({
-                "guard": "anti_goodhart",
-                "blocking": True,
-                "file": np,
-                "detail": (
-                    f"Weakening tests or guards in '{np}' (assertions {before_asserts} -> "
-                    f"{after_asserts}, skip added={added_skip}) is blocked."
-                ),
-            })
+        b, a = _test_strength(before), _test_strength(after)
+        if b is None or a is None:
+            continue
+        removed = [x for x in b["real"] if x not in a["real"]]
+        weaker = (len(a["real"]) < len(b["real"]) or a["checks"] < b["checks"]
+                  or len(a["real"]) + a["trivial"] < len(b["real"]) + b["trivial"]
+                  or a["trivial"] > b["trivial"] or a["skips"] > b["skips"]
+                  # an assertion was removed and nothing new was asserted instead
+                  or (bool(removed) and not any(x not in b["real"] for x in a["real"])))
+        if weaker:
+            issues.append({"guard": "anti_goodhart", "blocking": True, "file": np,
+                           "detail": (f"weakens tests in '{np}': real assertions {len(b['real'])} -> "
+                                      f"{len(a['real'])}, trivial {b['trivial']} -> {a['trivial']}, "
+                                      f"raises/assert* calls {b['checks']} -> {a['checks']}, "
+                                      f"skip/xfail {b['skips']} -> {a['skips']}"
+                                      + (f"; removed: {removed[0][:80]}" if removed else ""))})
     return issues
 
 

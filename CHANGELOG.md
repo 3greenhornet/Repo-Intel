@@ -2,6 +2,53 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.8.0] — Security fixes, real analyzers, a lifecycle-aware auditor, self-audit, compact MCP tools - 2026-11-28
+
+### Security
+- **FIX-SEC-01: the investigator could execute any ingested repository's code.** `run_targeted_tests` (added in 1.7.0) ran `pytest` in the real repository with the server's environment, including API keys, for any `/query/investigate` call. It is now:
+  - off unless `AGENT_RUN_TESTS=1`, and hidden from the agent's tool list when off;
+  - run in a throw-away copy, so tests cannot modify the repository;
+  - run with an environment stripped of API keys and tokens;
+  - refused for repositories cloned from a remote URL, unless `AGENT_RUN_TESTS_REMOTE=1`.
+- **FIX-SEC-02:** `POST /ice/advise` and `/repointel/advise` now honour `REQUIRE_AUTH` (the auditor found them).
+- **FIX-SEC-03: anti-Goodhart guard rebuilt on the AST.**
+  - Blocked: `assert True`, tautologies (`assert x == x`), removed assertions, fewer `assert*`/`raises` calls, and new skip/xfail markers.
+  - Guard, rule and benchmark files (`guards.py`, `CLAUDE.md`, `AGENTS.md`, `benchmark/`) can no longer be edited by the Lab at all; before, a proposal touching only those files was allowed.
+
+### Added
+- **FIX-TOOLS-01: maintained analyzers on ingested repositories** (`app/core/analysis/external_tools.py`), in full and incremental indexing:
+  - **ruff:** pyflakes, bugbear, Bandit-derived `S` rules, pylint errors and async pitfalls. Bandit itself is not run separately; it would only duplicate the `S` rules.
+  - **vulture:** dead code. Decorated entry points such as FastAPI routes are skipped.
+  - **radon:** complexity ≥ 15.
+  - **gitleaks:** secrets. Values are always redacted; git-ignored files and empty `KEY=` lines are skipped.
+  - **pip-audit:** exactly-pinned requirements only, nothing installed.
+  - Severities are calibrated: `exec`/`eval`/unsafe YAML are critical; f-string SQL, `shell=True` and pickle are major review items.
+  - Measured on this repo: 7 s per run.
+- **FIX-AUDIT-02: lifecycle and auth checks that find what a person found by hand** (`audit_analyzer.py`):
+  - **"Created and listed, but no reachable way to remove":** entities come from storage/service function names, API routes and UI calls.
+    - Removal must be reachable by the user (a DELETE, archive/close/reject route, or a PATCH/PUT that changes `status`); internal helpers such as a cache reset do not count.
+    - Audit-trail records (events, logs, decisions) are exempt.
+    - **Regression-tested on the original repository (commit 94cf070): it now reports the missing repository removal.**
+  - **"No authentication anywhere"** for APIs with three or more state-changing routes.
+  - A dynamic UI path segment (`${act}`) now matches a fixed backend segment, so the Lab is no longer reported as a dead endpoint.
+- **Goal archive** (found by the auditor): `POST /api/v1/ice/repo/{id}/goals/{goal_id}/status` (`satisfied`, `abandoned`, …), with **Done** and **Archive** buttons on the ICE page. ICE keeps the history.
+- **FIX-AUTO-01: scheduled self-audit** (`app/core/selfaudit.py`, `POST /api/v1/self-audit/run`, `GET /api/v1/self-audit/latest`, Overview card). Every `SELF_AUDIT_INTERVAL_HOURS` (default 24) it:
+  - incrementally re-indexes each local repository;
+  - lists findings that are new or resolved since the last run (line shifts don't count as new; dismissed findings are excluded);
+  - re-checks the repository's ICE goals;
+  - writes a JSON and Markdown report.
+- **FIX-MCP-01: compact, LLM-free MCP tools for coding agents:** `search_code`, `file_outline`, `read_lines` and `grep_code`. `find_findings` and `run_sast_scan` now return compact rows.
+  - Measured (`scripts/measure_mcp_savings.py`, 6 code-location questions on this repo): **92% fewer context tokens** than grep-and-read (17k vs 218k), and the right file was found 5/6 vs 3/6 times.
+- **Local LLM fallback:**
+  - The workspace Ollama instance (`qwen2.5:3b`, port 11435) is appended last to the chain when it answers.
+  - The provider order is rotated against ICE's, so the two services don't hit the same rate limit at the same position.
+- **Verification tooling:**
+  - `scripts/ui_probe.py` opens every dashboard page in headless Chromium and fails on console errors, failed API calls or visible "undefined"/"NaN".
+  - Schemathesis fuzzing of the OpenAPI spec.
+
+### Fixed
+- **Lab on Windows:** `proposal.json` writes and reads retry on sharing violations. This was the cause of the rare test failure seen since 1.6.0.
+
 ## [1.7.0] — Structural Audit, RAG Latency/Cache, & Improvement Lab Loop - 2026-11-28
 
 ### Added

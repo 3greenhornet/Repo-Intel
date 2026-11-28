@@ -110,6 +110,16 @@ class Phase1Pipeline:
                 repo_path, snapshot.files, code_intelligence=code_intelligence, persist_to_db=False)
             findings += run_sonarqube(repo_path, snapshot.repo_id)
             findings += run_codeql(repo_path, snapshot.repo_id)
+            # Maintained analyzers (ruff, vulture, radon, gitleaks, pip-audit) —
+            # FIX-TOOLS-01; each is optional and never breaks the build.
+            try:
+                from app.core.analysis.external_tools import run_external_analyzers
+
+                ext_findings, ext_stats = run_external_analyzers(repo_path, snapshot.files)
+                findings += ext_findings
+                report["phases"]["external_tools"] = ext_stats
+            except Exception as exc:
+                logger.warning(f"External analyzers skipped ({exc})")
             if __import__("os").environ.get("ENABLE_AUDIT_ANALYSIS", "1") != "0":
                 try:
                     from app.core.analysis.audit_analyzer import run_audit_analysis
@@ -368,6 +378,14 @@ class Phase1Pipeline:
         code_intelligence = extract_code_intelligence(asts)
         findings = run_builtin_analysis(repo_path, touched_files, code_intelligence)
         findings += run_semgrep_scan(repo_path, files=sorted(touched_paths))
+        # External analyzers scoped to the touched files (FIX-TOOLS-01): their
+        # rows are replaced below together with the other touched-file rows.
+        try:
+            from app.core.analysis.external_tools import run_external_analyzers
+
+            findings += run_external_analyzers(repo_path, touched_files)[0]
+        except Exception as exc:
+            logger.warning(f"External analyzers skipped in incremental update ({exc})")
 
         # Step 4: MERGE with existing chunks — do not replace the index
         existing_chunks = list(self.vector_indexer.chunks_by_repo.get(repo_id, []))

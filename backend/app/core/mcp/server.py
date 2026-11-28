@@ -56,7 +56,26 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "repo_id": {"type": "string"}, "question": {"type": "string"}},
          "required": ["repo_id", "question"]}},
-    {"name": "find_findings", "description": "Get security/bug/code smell findings for a repository.",
+    # Compact, LLM-free tools (FIX-MCP-01): built for coding agents such as
+    # Claude Code / Antigravity that already reason themselves and only need
+    # precise, small context. No RepoIntel LLM call is made.
+    {"name": "search_code", "description": "Hybrid code search (BM25 + embeddings + graph, reranked) WITHOUT an LLM. "
+     "Returns the top matching snippets with file:line. Use this instead of reading whole files.",
+     "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "query": {"type": "string"},
+                                                      "top_k": {"type": "integer", "default": 5}},
+                     "required": ["repo_id", "query"]}},
+    {"name": "file_outline", "description": "Functions, classes and signatures of one file (no file body).",
+     "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "file_path": {"type": "string"}},
+                     "required": ["repo_id", "file_path"]}},
+    {"name": "read_lines", "description": "Read an exact 1-indexed line range of a repository file (max 400 lines).",
+     "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "file_path": {"type": "string"},
+                                                      "start_line": {"type": "integer"}, "end_line": {"type": "integer"}},
+                     "required": ["repo_id", "file_path", "start_line", "end_line"]}},
+    {"name": "grep_code", "description": "Regex/literal search over indexed files: file, line, text (max 50 matches).",
+     "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "pattern": {"type": "string"},
+                                                      "path_prefix": {"type": "string"}},
+                     "required": ["repo_id", "pattern"]}},
+    {"name": "find_findings", "description": "Get security/bug/code smell findings for a repository (compact rows).",
      "inputSchema": {"type": "object", "properties": {
          "repo_id": {"type": "string"}, "severity": {"type": "string"}}}},
     {"name": "explain_finding", "description": "Explain a specific finding with rule detail.",
@@ -157,9 +176,41 @@ def _pipelines() -> tuple[Phase1Pipeline, Phase2Pipeline]:
     return _phase1, _phase2
 
 
+_COMPACT_KEYS = ("severity", "tool", "rule_id", "file_path", "line_start", "message")
+
+
+def _compact(rows: list[dict], limit: int) -> list[dict]:
+    """Finding rows without ids, hashes, timestamps and metadata (an agent
+    needs where and what, not the storage record) -- ~4x fewer tokens."""
+    return [{k: (str(r.get(k))[:240] if k == "message" else r.get(k)) for k in _COMPACT_KEYS} for r in rows[:limit]]
+
+
+def _agent_tool(phase1, phase2, tool: str, args: dict, repo_id: str) -> dict:
+    from app.core.agent.tools import ToolExecutor
+
+    phase1.restore_knowledge(repo_id)
+    out = ToolExecutor(phase1, phase2).execute(tool, args, repo_id)
+    return {"content": [{"type": "text", "text": json.dumps(out, default=str)}]}
+
+
 def handle_tool(name: str, arguments: dict) -> dict:
     phase1, phase2 = _pipelines()
     repo_id = arguments.get("repo_id", "")
+
+    if name == "search_code":
+        return _agent_tool(phase1, phase2, "search_code",
+                           {"query": arguments["query"], "top_k": min(int(arguments.get("top_k", 5)), 15)}, repo_id)
+    if name == "file_outline":
+        return _agent_tool(phase1, phase2, "get_file_outline", {"file_path": arguments["file_path"]}, repo_id)
+    if name == "read_lines":
+        start = max(1, int(arguments.get("start_line", 1)))
+        end = min(int(arguments.get("end_line", start + 120)), start + 399)
+        return _agent_tool(phase1, phase2, "read_file_lines",
+                           {"file_path": arguments["file_path"], "start_line": start, "end_line": end}, repo_id)
+    if name == "grep_code":
+        return _agent_tool(phase1, phase2, "search_exact",
+                           {"pattern": arguments["pattern"], "path_prefix": arguments.get("path_prefix", ""),
+                            "max_matches": 50}, repo_id)
 
     if name == "query_repository":
         phase1.restore_knowledge(repo_id)
@@ -169,7 +220,8 @@ def handle_tool(name: str, arguments: dict) -> dict:
 
     if name == "find_findings":
         findings = phase1.db.get_findings(repo_id, severity=arguments.get("severity"))
-        return {"content": [{"type": "text", "text": json.dumps(findings[:50], default=str)}]}
+        return {"content": [{"type": "text", "text": json.dumps(
+            {"total": len(findings), "findings": _compact(findings, 50)}, default=str)}]}
 
     if name == "explain_finding":
         rows = phase1.db.get_findings(repo_id)
@@ -199,7 +251,7 @@ def handle_tool(name: str, arguments: dict) -> dict:
                 "repo_id": repo_id,
                 "category": cat,
                 "total_findings": len(findings),
-                "findings": findings[:100],
+                "findings": _compact(findings, 100),
             }, default=str)}]
         }
 

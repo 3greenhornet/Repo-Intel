@@ -83,14 +83,29 @@ class ImprovementLab:
         p = self._dir(pid) / "proposal.json"
         if not p.exists():
             raise LabError("proposal not found")
-        return json.loads(p.read_text(encoding="utf-8"))
+        # Windows: a concurrent os.replace() by the worker thread can make the
+        # file briefly unreadable (sharing violation) — retry instead of failing.
+        for attempt in range(20):
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except (PermissionError, ValueError):
+                if attempt == 19:
+                    raise
+                time.sleep(0.05)
 
     def _save(self, prop: dict) -> None:
         d = self._dir(prop["id"])
         d.mkdir(parents=True, exist_ok=True)
         tmp = d / "proposal.json.tmp"
         tmp.write_text(json.dumps(prop, indent=2, default=str), encoding="utf-8")
-        os.replace(tmp, d / "proposal.json")
+        for attempt in range(40):  # a reader holding the file open blocks replace on Windows
+            try:
+                os.replace(tmp, d / "proposal.json")
+                return
+            except PermissionError:
+                if attempt == 39:
+                    raise
+                time.sleep(0.05)
 
     def list(self) -> list[dict]:
         out = []
@@ -410,10 +425,13 @@ class ImprovementLab:
                 # "review": apply then requires an explicit acknowledgement.
                 warnings = [i for i in verdict["issues"] if not i["blocking"]]
                 status = "rejected" if not verdict["ok"] else ("review" if warnings else "ready")
+                if status == "rejected":
+                    self._attach_ice_advice(prop)
                 self._event(prop, status, "; ".join(
                     i["detail"] for i in verdict["issues"] if i["blocking"] or status == "review")[:300])
             except Exception as exc:
                 prop["error"] = f"{type(exc).__name__}: {exc}"[:500]
+                self._attach_ice_advice(prop)
                 self._event(prop, "failed", prop["error"])
             finally:
                 # The sandbox is only needed while evaluating; the proposal keeps
@@ -421,6 +439,22 @@ class ImprovementLab:
                 shutil.rmtree(sandbox, ignore_errors=True)
 
     # ------------------------------------------------------------------ apply / revert / discard
+    @staticmethod
+    def _attach_ice_advice(prop: dict) -> None:
+        """Best-effort: when a Lab proposal fails or is rejected, ask ICE for guidance."""
+        try:
+            from app.core.bridge.ice_client import get_ice_client
+
+            client = get_ice_client()
+            if not client.is_reachable():
+                return
+            goal = f"Fix failed lab proposal: {prop.get('instruction', '')[:160]}"
+            adv = client.advise(goal=goal, repo_id=prop.get("repo_id"))
+            if isinstance(adv, dict) and adv.get("status") != "offline_fallback":
+                prop["ice_advice"] = adv
+        except Exception:
+            pass
+
     def apply(self, pid: str, force: bool = False, acknowledge: bool = False) -> dict:
         prop = self.load(pid)
         if prop["status"] not in ("ready", "review", "rejected"):

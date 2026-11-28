@@ -107,7 +107,9 @@ class AuditReport:
 
 
 def _normalize_route_pattern(path: str) -> str:
-    clean = path.split("?")[0].strip()
+    # ${...} may itself contain "?" (a ternary building "?force=true"), so the
+    # query string is cut only after template expressions are resolved.
+    clean = path.strip()
     out: list[str] = []
     i = 0
     n = len(clean)
@@ -130,7 +132,7 @@ def _normalize_route_pattern(path: str) -> str:
         else:
             out.append(clean[i])
             i += 1
-    clean = "".join(out)
+    clean = "".join(out).split("?")[0]
     clean = re.sub(r"\{[^}]+\}", "{param}", clean)
     clean = re.sub(r":[a-zA-Z_][a-zA-Z0-9_]*", "{param}", clean)
     return clean.rstrip("/") or "/"
@@ -155,6 +157,14 @@ def _route_to_regex(route_path: str) -> re.Pattern[str]:
     norm = _normalize_route_pattern(route_path)
     escaped = re.escape(norm).replace(r"\{param\}", r"[^/?]+")
     return re.compile(rf"^{escaped}$")
+
+
+def _segments_compatible(ui_norm: str, backend_path: str) -> bool:
+    """Segment-wise match where a dynamic segment on EITHER side matches any
+    value: a UI call to /items/${id}/${action} reaches /items/{id}/apply."""
+    u = [p for p in ui_norm.split("/") if p]
+    b = [p for p in _normalize_route_pattern(backend_path).split("/") if p]
+    return len(u) == len(b) and all(x == y or "{param}" in (x, y) for x, y in zip(u, b))
 
 
 def _extract_python_routes(rel_path: str, source: str) -> list[RouteEndpoint]:
@@ -228,6 +238,79 @@ def _is_test_path(rel_path: str) -> bool:
     )
 
 
+# --------------------------------------------------------------------------- entity lifecycle
+# Verbs that create, read and end the life of an entity. "End" includes soft
+# deletes (archive, close, supersede ...): a design that never hard-deletes is
+# fine as long as the user has SOME way to get rid of a record.
+_C_VERBS = ("create", "insert", "upsert", "add", "store", "save", "register", "ingest", "import", "new")
+_R_VERBS = ("get", "list", "fetch", "load", "read", "find", "search", "iter", "all")
+_D_VERBS = ("delete", "remove", "purge", "drop", "destroy", "archive", "close", "retire", "deactivate",
+            "supersede", "discard", "revoke", "cancel", "unlink", "clear", "evict", "prune",
+            "reject", "dismiss", "resolve", "status", "triage")
+# Audit-trail records are append-only by design; never ask for a way to remove them.
+_APPEND_ONLY = ("event", "log", "ledger", "history", "audit", "trace", "metric", "replay", "timeline",
+                "maturity", "outline", "brief", "report", "snapshot", "job", "decision")
+_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+([a-z][a-z0-9_]*)\s*\(", re.MULTILINE)
+_ENTITY_STOP = {"for", "by", "of", "in", "from", "with", "to", "batch", "all", "many", "bulk", "if", "or"}
+
+
+def _singular(word: str) -> str:
+    if word.endswith(("eses", "yses")):            # hypotheses, analyses
+        return word[:-2] + "is"
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith(("sses", "xes", "ches", "shes")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss") and len(word) > 3:
+        return word[:-1]
+    return word
+
+
+def _verb_entity(name: str) -> tuple[str, str] | None:
+    """'list_repositories' -> ('R', 'repository'); 'delete_findings_for_repo' -> ('D', 'finding')."""
+    parts = name.lstrip("_").split("_")
+    if len(parts) < 2:
+        return None
+    verb = parts[0]
+    kind = "C" if verb in _C_VERBS else "R" if verb in _R_VERBS else "D" if verb in _D_VERBS else None
+    if kind is None:
+        return None
+    ent: list[str] = []
+    for tok in parts[1:]:
+        if tok in _ENTITY_STOP:
+            break
+        ent.append(tok)
+    if not ent:
+        return None
+    return kind, _singular("_".join(ent))
+
+
+def _same_entity(a: str, b: str) -> bool:
+    """'repo' ~ 'repository', 'goal' ~ 'goals'; short prefixes (>= 4 chars) count."""
+    if a == b:
+        return True
+    short, long_ = sorted((a, b), key=len)
+    return len(short) >= 4 and long_.startswith(short)
+
+
+def _route_kind(method: str, path: str) -> str | None:
+    last = [p for p in _normalize_route_pattern(path).split("/") if p and p != "{param}"]
+    tail = last[-1].lower() if last else ""
+    if method == "DELETE" or tail in _D_VERBS:
+        return "D"
+    if method == "GET":
+        return "R"
+    if method in ("POST", "PUT") and tail not in ("search", "query", "advise", "explain", "evaluate"):
+        return "C"
+    return None
+
+
+_AUTH_ANYWHERE_RE = re.compile(
+    r"\b(?:HTTPBearer|OAuth2PasswordBearer|APIKeyHeader|APIKeyQuery|HTTPBasic|jwt\.decode|"
+    r"require_auth|login_required|verify_token|get_current_user|AuthenticationMiddleware|"
+    r"passport\.authenticate|express-jwt|next-auth)\b")
+
+
 def run_audit_analysis(
     repo_path: Path | str,
     files: list[FileRecord] | None = None,
@@ -245,6 +328,9 @@ def run_audit_analysis(
     test_contents: list[str] = []
     core_modules: list[tuple[str, str]] = []  # (stem, rel_path)
     html_files: list[tuple[Path, str, str]] = []
+    entity_defs: dict[str, dict[str, tuple[str, int]]] = {}  # entity -> {C/R/D: (file, line)}
+    py_sources: dict[str, str] = {}
+    auth_mechanism_files: list[str] = []
 
     for rec in files:
         rel = rec.path.replace("\\", "/")
@@ -263,6 +349,14 @@ def run_audit_analysis(
         low = rel.lower()
         if low.endswith(".py"):
             endpoints.extend(_extract_python_routes(rel, content))
+            py_sources[rel] = content
+            for m in _DEF_RE.finditer(content):
+                ve = _verb_entity(m.group(1))
+                if ve:
+                    line_no = content.count(chr(10), 0, m.start()) + 1
+                    entity_defs.setdefault(ve[1], {}).setdefault(ve[0], (rel, line_no))
+            if _AUTH_ANYWHERE_RE.search(content):
+                auth_mechanism_files.append(rel)
             for verb, entity in _CRUD_STORE_RE.findall(content):
                 stem = entity.lower().rstrip("s") if len(entity) > 3 else entity.lower()
                 store_actions.setdefault(stem, set()).add(verb.lower())
@@ -379,7 +473,7 @@ def run_audit_analysis(
             norm = _normalize_route_pattern(raw_url)
             if not norm.startswith("/api/"):
                 continue
-            if not any(rx.match(norm) for rx, _ep in backend_matchers):
+            if not any(rx.match(norm) or _segments_compatible(norm, ep.path) for rx, ep in backend_matchers):
                 if (rel, norm) in seen_dead:
                     continue
                 seen_dead.add((rel, norm))
@@ -460,6 +554,79 @@ def run_audit_analysis(
                         confidence=0.80,
                     )
                 )
+
+    # 5. Entity lifecycle: something the user can create and list, but has no
+    #    reachable way to get rid of (the "no way to remove an ingested
+    #    repository" class of gap). Removal must be reachable by the user (an
+    #    API route); an internal helper such as a cache reset does not count.
+    #    Creation may be indirect (POST /ingest -> upsert_repository).
+    route_kinds: dict[str, set[str]] = {}
+    collections: dict[str, RouteEndpoint] = {}
+    for ep in endpoints:
+        segs = [p for p in _normalize_route_pattern(ep.path).split("/") if p and p not in ("api", "v1", "v2")]
+        named = [p for p in segs if p != "{param}"]
+        if not named:
+            continue
+        kind = _route_kind(ep.method, ep.path)
+        if kind is None and ep.method in ("PATCH", "PUT") and segs and segs[-1] == "{param}":
+            # PATCH /cases/{id} {"status": "abandoned"}: a status change can end a record
+            src = py_sources.get(ep.file_path, "")
+            body = chr(10).join(src.splitlines()[ep.line_start - 1: ep.line_start + 25])
+            if re.search(r"\bstatus\b", body):
+                kind = "D"
+        tail = named[-1].lower()
+        if kind == "D" and tail in _D_VERBS and len(named) > 1:
+            stem = _singular(named[-2].lower())      # "/repos/{id}/archive" -> repo
+        else:
+            stem = _resource_stem(ep.path)
+        if not stem or not kind:
+            continue
+        route_kinds.setdefault(stem, set()).add(kind)
+        # a collection: GET whose last segment is a plural noun, e.g. /repos, /cases/{id}/claims
+        if ep.method == "GET" and segs and segs[-1] != "{param}" and tail.endswith("s") and _singular(tail) == stem:
+            collections.setdefault(stem, ep)
+    reported: set[str] = set()
+    for stem, ep in collections.items():
+        if any(stem.startswith(w) or stem.endswith(w) for w in _APPEND_ONLY):
+            continue
+        kinds = set()
+        for other, okinds in route_kinds.items():
+            if _same_entity(other, stem):
+                kinds |= okinds
+        related = [e for e in entity_defs if _same_entity(e, stem)]
+        created = "C" in kinds or any("C" in entity_defs[e] for e in related)
+        if not created or "D" in kinds:
+            continue
+        key = min([stem] + related, key=len)
+        if key in reported:
+            continue
+        reported.add(key)
+        how = sorted({f"{entity_defs[e]['C'][0]}" for e in related if "C" in entity_defs[e]})
+        gap = {"resource": stem, "route_kinds": sorted(kinds), "kind": "no_way_to_remove",
+               "file_path": ep.file_path, "line_start": ep.line_start}
+        report.lifecycle_gaps.append(gap)
+        report.findings.append(Finding(
+            tool="audit", rule_id="audit-lifecycle-no-remove",
+            message=(f"'{stem}' records can be created" + (f" (e.g. via {how[0]})" if how else "")
+                     + f" and listed ({ep.method} {ep.path}), but no route deletes, archives, closes or "
+                     "rejects them, so users cannot remove records they no longer want."),
+            severity="major", file_path=ep.file_path, line_start=ep.line_start, line_end=ep.line_start,
+            finding_type="incomplete_feature", confidence=0.75,
+        ))
+
+    # 6. No authentication anywhere while the API changes state.
+    mutating = [ep for ep in endpoints if ep.method in ("POST", "PUT", "PATCH", "DELETE")
+                and not _PUBLIC_MUTATION_RE.search(ep.path)]
+    if len(mutating) >= 3 and not repo_uses_auth and not auth_mechanism_files:
+        first = mutating[0]
+        report.auth_gaps.append({"kind": "no_auth_anywhere", "mutating_endpoints": len(mutating)})
+        report.findings.append(Finding(
+            tool="audit", rule_id="audit-no-auth-anywhere",
+            message=(f"The API has {len(mutating)} state-changing endpoints and no authentication mechanism "
+                     "at all. Acceptable only while the server is bound to localhost for a single user."),
+            severity="major", file_path=first.file_path, line_start=first.line_start,
+            line_end=first.line_start, finding_type="vulnerability", confidence=0.85,
+        ))
 
     for fpath, rel, content in html_files:
         for attr in _ASSET_ATTR_RE.findall(content):

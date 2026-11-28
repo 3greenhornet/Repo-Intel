@@ -401,14 +401,16 @@ function findingDrawer(f) {
 // ================================================================== Overview
 route("overview", async (view) => {
   const rid = encodeURIComponent(state.repoId);
-  const [detail, health, risk, recs, queries, findings, audit] = await Promise.all([
+  const [detail, health, risk, recs, queries, findings, audit, selfAudit] = await Promise.all([
     cached(repoPath()), cached(repoPath("/health-score")),
     cached(repoPath("/risk?limit=6")).catch(() => ({ files: [] })),
     cached(`/api/v1/findings/${rid}/recommendations?limit=6`).catch(() => ({ recommendations: [] })),
     cached(repoPath("/queries?limit=6")).catch(() => ({ queries: [] })),
     getFindings(),
     cached(repoPath("/audit")).catch(() => null),
+    api("/api/v1/self-audit/latest").catch(() => null),
   ]);
+  const saRepo = (selfAudit?.repos || []).find((r) => r.repo_id === rid);
   const st = detail.stats || {};
   const ing = st.ingestion || {}, par = st.parsing || {}, hist = st.history || {};
   const cats = ing.by_category || {};
@@ -474,8 +476,31 @@ route("overview", async (view) => {
                 <li>${sevBadge(f.severity)}<div class="grow"><div class="title">${esc(f.message)}</div>
                 <div class="meta mono">${esc(f.file_path)}:${esc(f.line_start)} · ${esc(f.rule_id)}</div></div></li>`).join("")}</ul>` : empty("No structural contract gaps found"));
           })(), { sub: "lifecycle, auth, stubs & UI parity" })}
+        ${card("Self-audit", (() => {
+            if (!selfAudit || selfAudit.status === "never_run") return empty("Not run yet", "RepoIntel re-checks every repository on a schedule and lists what is new since the last run.");
+            if (!saRepo) return empty("This repository was not in the last run");
+            if (saRepo.skipped) return empty("Skipped", saRepo.skipped);
+            const head = saRepo.baseline_run
+              ? `Baseline recorded: ${fmt(saRepo.open_findings)} open findings. The next run lists what changed.`
+              : `<b>${fmt(saRepo.new_count)}</b> new · <b>${fmt(saRepo.resolved_count)}</b> resolved · ${fmt(saRepo.open_findings)} open`;
+            const goals = (saRepo.ice_goals?.goals || []);
+            return `<div class="subtle" style="font-size:12.5px;margin-bottom:8px">${head} · ${esc(timeAgo(selfAudit.finished))}</div>` +
+              ((saRepo.new || []).length ? `<ul class="list">${saRepo.new.slice(0, 6).map((f) => `
+                <li>${sevBadge(f.severity)}<div class="grow"><div class="title">${esc(f.message)}</div>
+                <div class="meta mono">${esc(f.file_path)}:${esc(f.line_start)} · ${esc(f.rule_id)}</div></div></li>`).join("")}</ul>` : "") +
+              (goals.length ? `<h3 style="margin:12px 0 6px">ICE goals</h3><ul class="list">${goals.map((g) => `
+                <li><div class="grow"><div class="title">${esc(g.goal)}</div><div class="meta">${esc(g.maturity || g.error || "")}${g.progress ? ` · ${esc(g.progress)}` : ""}${g.auto_discovery && g.auto_discovery.startsWith("scheduled") ? " · cross-domain research started" : ""}</div></div></li>`).join("")}</ul>` : "");
+          })(), { sub: "what changed since the last scheduled run", right: `<button class="btn sm" id="sa-run">Run now</button>` })}
       </div>
     </div>`;
+  $("#sa-run")?.addEventListener("click", async (e) => {
+    const b = e.currentTarget; b.disabled = true; b.innerHTML = `<span class="spinner"></span> Running`;
+    try {
+      const r = await api("/api/v1/self-audit/run", { method: "POST" });
+      toast(r.status === "already_running" ? "A self-audit is already running" : `Self-audit done in ${fmt(r.seconds, 1)} s`);
+      state.cache.clear(); render();
+    } catch (err) { toast(err.message, true); b.disabled = false; b.textContent = "Run now"; }
+  });
   view.onclick = (e) => {
     const t = e.target.closest("[data-goto-type]"); if (t) { state.findings.type = t.dataset.gotoType; state.findings.page = 0; location.hash = "#/findings"; return; }
     const r = e.target.closest("[data-rec]"); if (r) { const f = findings.find((x) => x.id === r.dataset.rec); if (f) findingDrawer(f); return; }
@@ -1096,7 +1121,8 @@ async function renderGoals(connected) {
   let data;
   try { data = await api(`/api/v1/ice/repo/${encodeURIComponent(state.repoId)}/goals`); }
   catch (e) { box.innerHTML = errorBox(e); return; }
-  const goals = (data.goals || []).sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9));
+  // archived (abandoned) and superseded goals stay in ICE's history but leave this list
+  const goals = (data.goals || []).filter((g) => !["abandoned", "superseded"].includes(g.status)).sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9));
   const mat = (g) => {
     const m = g.latest_maturity?.maturity;
     if (!m) return `<span class="subtle">not assessed</span>`;
@@ -1112,7 +1138,9 @@ async function renderGoals(connected) {
             <div class="subtle" style="font-size:12px">${esc(g.kind.replace(/_/g, " "))}${(g.tags || []).map((t) => ` <span class="tag">${esc(t)}</span>`).join("")}${g.success_criteria ? ` · done when: ${esc(g.success_criteria)}` : ""}${g.target_date ? ` · by ${esc(g.target_date)}` : ""}</div></td>
           <td>${esc(g.clarity_level)} / 4</td>
           <td>${mat(g)}</td>
-          <td><button class="btn sm" data-sync="${esc(g.goal_id)}" title="Check this goal against ${esc(repo?.name || "")}'s code graph">Check code</button></td>
+          <td style="white-space:nowrap"><button class="btn sm" data-sync="${esc(g.goal_id)}" title="Check this goal against ${esc(repo?.name || "")}'s code graph">Check code</button>
+            ${g.status === "satisfied" ? `<span class="badge good"><span class="dot"></span>Done</span>` : `<button class="btn sm" data-gstatus="satisfied" data-goal="${esc(g.goal_id)}" title="Mark this goal as achieved">Done</button>`}
+            <button class="btn sm" data-gstatus="abandoned" data-goal="${esc(g.goal_id)}" title="Archive: hide this goal (ICE keeps its history)">Archive</button></td>
         </tr>`).join("")}</tbody></table></div>`
       : empty("No goals yet", "Record what this project should achieve; ICE tracks it across sessions and checks it against the code."),
       { flush: !!goals.length, sub: data.case_id ? `ICE case <span class="mono">${esc(data.case_id)}</span>` : "" })}
@@ -1135,6 +1163,17 @@ async function renderGoals(connected) {
         <div id="rs-out" style="margin-top:10px"></div>`, { sub: "results are saved as evidence in this repo's ICE case" })}
     </div></div>`;
   box.onclick = async (e) => {
+    const st = e.target.closest("[data-gstatus]");
+    if (st) {
+      if (st.dataset.gstatus === "abandoned" && !confirm("Archive this goal? It disappears from this list; ICE keeps its history.")) return;
+      st.disabled = true;
+      try {
+        await api(`/api/v1/ice/repo/${encodeURIComponent(state.repoId)}/goals/${encodeURIComponent(st.dataset.goal)}/status`, { method: "POST", body: { status: st.dataset.gstatus } });
+        toast(st.dataset.gstatus === "abandoned" ? "Goal archived" : "Goal marked done");
+        renderGoals(true);
+      } catch (err) { toast(err.message, true); st.disabled = false; }
+      return;
+    }
     const b = e.target.closest("[data-sync]");
     if (!b) return;
     b.disabled = true; b.innerHTML = `<span class="spinner"></span>`;

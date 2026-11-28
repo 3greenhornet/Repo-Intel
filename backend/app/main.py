@@ -76,7 +76,12 @@ except Exception:
 @asynccontextmanager
 async def _lifespan(_app):
     _warm_models()  # defined below; resolved at startup
+    # Scheduled self-audit (FIX-AUTO-01); SELF_AUDIT_INTERVAL_HOURS=0 disables it.
+    from app.core.selfaudit import scheduler_loop
+
+    task = asyncio.create_task(scheduler_loop(lambda: get_pipelines()[0]))
     yield
+    task.cancel()
 
 
 app = FastAPI(
@@ -925,6 +930,25 @@ def _enforce_lab_local_safety(request: Request) -> None:
         )
 
 
+@app.post("/api/v1/self-audit/run")
+async def self_audit_run(request: Request, user: dict = Depends(require_auth)):
+    """Run the self-audit now: incremental re-index of every local repository,
+    new/resolved findings since the last run, ICE goal re-checks, report."""
+    from app.core.selfaudit import run_self_audit
+
+    _enforce_lab_local_safety(request)
+    phase1, _ = get_pipelines()
+    return await asyncio.to_thread(run_self_audit, phase1)
+
+
+@app.get("/api/v1/self-audit/latest")
+async def self_audit_latest():
+    from app.core.selfaudit import latest_report
+
+    return latest_report() or {"status": "never_run",
+                               "detail": "runs every SELF_AUDIT_INTERVAL_HOURS (default 24) or on demand"}
+
+
 @app.get("/api/v1/lab/status")
 async def lab_status():
     """Engines available to the lab and the folder it may write to."""
@@ -1211,7 +1235,7 @@ async def ice_hypotheses(case_id: str = "case_default", status: str | None = Non
 
 @app.post("/api/v1/ice/advise")
 @app.post("/api/v1/repointel/advise")
-async def ice_advise(req: ICEAdviseRequest):
+async def ice_advise(req: ICEAdviseRequest, user: dict = Depends(require_auth)):
     """Ask ICE for recommended next steps combining goal clarity and codebase maturity."""
     from app.core.bridge.ice_client import get_ice_client
     client = get_ice_client()
@@ -1325,6 +1349,21 @@ async def ice_repo_create_goal(repo_id: str, req: ICEGoalRequest, user: dict = D
         raise HTTPException(status_code=503, detail="ICE is unreachable or has no database")
     payload = {k: v for k, v in req.model_dump().items() if v not in (None, [], "")}
     return await asyncio.to_thread(_ice_call, client.create_goal, cid, payload)
+
+
+class ICEGoalStatusRequest(BaseModel):
+    status: str = Field(..., pattern="^(satisfied|abandoned|active|exploring)$")
+    note: str = Field("", max_length=500)
+
+
+@app.post("/api/v1/ice/repo/{repo_id}/goals/{goal_id}/status")
+async def ice_repo_goal_status(repo_id: str, goal_id: str, req: ICEGoalStatusRequest,
+                               user: dict = Depends(require_auth)):
+    """Mark a goal done or archive it (FIX-AUDIT-02: goals could be created and
+    listed from RepoIntel but never removed). ICE keeps the history."""
+    from app.core.bridge.ice_client import get_ice_client
+
+    return await asyncio.to_thread(_ice_call, get_ice_client().set_goal_status, goal_id, req.status, req.note)
 
 
 @app.post("/api/v1/ice/repo/{repo_id}/goals/{goal_id}/sync-maturity")
