@@ -466,8 +466,21 @@ class Phase1Pipeline:
         all_affected_paths = sorted(touched_paths | deleted_paths)
         if hasattr(self.graph_store, "remove_file_graph") and hasattr(self.graph_store, "insert_partial_graph"):
             self.graph_store.remove_file_graph(repo_id, all_affected_paths)
-            if touched_files:
-                self.graph_store.insert_partial_graph(repo_id, touched_files, code_intelligence, findings)
+            if touched_files or deleted_paths:
+                # FIX-GRAPH-01: resolve CALLS/IMPORTS edges against the WHOLE repository.
+                # remove_file_graph drops every edge touching the changed files' old nodes,
+                # including calls INTO them from unchanged files, and symbol ids carry line
+                # numbers, so they change whenever a file shifts. Resolving only the touched
+                # files lost those inbound edges (and calls from touched files into unchanged
+                # ones): impact analysis on ICE's _emit_event found 1 caller module of 16.
+                # Parsing is cheap next to analysis and embedding, which stay touched-only.
+                graph_ci = code_intelligence
+                if len(all_files) > len(touched_files):
+                    try:
+                        graph_ci = extract_code_intelligence(parse_code_files(repo_path, all_files))
+                    except Exception as exc:  # degrade to the touched-only graph, never fail the update
+                        logger.warning(f"Whole-repo call resolution skipped ({exc})")
+                self.graph_store.insert_partial_graph(repo_id, touched_files, graph_ci, findings)
             logger.info("incremental_graph_updated", extra={"extra_fields": {
                 "touched": len(touched_paths), "deleted": len(deleted_paths)
             }})

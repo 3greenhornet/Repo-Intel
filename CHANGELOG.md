@@ -2,6 +2,31 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.9.1] — Fixes found by measuring a real coding agent - 2026-12-01
+
+Found with `benchmarks/agent_ab/` (headless Claude Code, fresh session per run, with and without these MCP tools;
+real token counts from Claude Code's own usage report, answers graded against keys checked in the code).
+
+### Fixed
+- **FIX-GRAPH-01: incremental updates eroded the call graph.** Symbol ids carry line numbers; when a file changed,
+  `remove_file_graph` dropped every edge touching its old nodes (including calls INTO it from unchanged files) and
+  calls were re-resolved from the changed files only. Impact analysis on ICE's `_emit_event` found 1 caller module
+  of 16; the live graphs had lost about 45% of their CALLS edges (RepoIntel 762 → 1382, ICE 1518 → 2601 after
+  repair). `_apply_delta` now resolves CALLS/IMPORTS over the whole repository (parsing only; analysis and
+  embedding stay touched-only). Test: `tests/unit/test_incremental_call_graph.py` (fails without the fix).
+- **FIX-MCP-03: file-only MCP tools loaded the whole vector index.** `grep_code`, `read_lines` and `file_outline`
+  restored embeddings and models before running, and `grep_code` re-walked and re-hashed the tree; the first call
+  of a fresh agent session took minutes (312 s measured). They now skip the index and grep the indexed file list:
+  `grep_code` 0.6 s.
+- **FIX-MCP-04: slow MCP startup.** The server imported the pipelines (networkx, models) before answering
+  `initialize` (~6 s, 9–25 s under load); a benchmark run saw Claude Code report "MCP servers failed to connect".
+  Imports are lazy now: 0.6 s.
+- **FIX-MCP-05: `read_lines` ignored common argument names.** `start`/`end`/`path` silently returned the file
+  from line 1 (8.9k characters of the wrong lines) or crashed with a bare KeyError; they are accepted now, and a
+  missing path gets a clear message.
+- Tool descriptions for `find_symbol_references` and `get_impact` now say when to use them (who calls X, what
+  breaks) instead of grepping for call sites.
+
 ## [1.9.0] — MCP for coding agents, incremental-update patterns - 2026-12-01
 
 ### Fixed

@@ -418,16 +418,28 @@ class ToolExecutor:
         except _re.error:
             rx = _re.compile(_re.escape(pattern))
 
-        from app.core.ingestion.file_walker import walk_repository
-
         prefix = (path_prefix or "").replace("\\", "/").lstrip("/")
+        # FIX-MCP-03: search the INDEXED files (the tool's contract) from the files table instead of
+        # re-walking and re-hashing the whole tree on every call (~10 s for 470 files on this laptop).
+        # Falls back to a walk when the repo has no file index.
+        indexed: dict = {}
+        try:
+            indexed = self.phase1.db.get_indexed_file_hashes(repo_id) or {}
+        except Exception:
+            indexed = {}
+        if indexed:
+            listing = sorted((p, size) for p, (_h, size) in indexed.items())
+        else:
+            from app.core.ingestion.file_walker import walk_repository
+
+            listing = [(r.path, r.size_bytes) for r in walk_repository(root)]
         matches: list[dict[str, Any]] = []
-        for rec in walk_repository(root):
-            rel = rec.path.replace("\\", "/")
+        for path, size in listing:
+            rel = path.replace("\\", "/")
             if prefix and not rel.startswith(prefix):
                 continue
             fpath = root / rel
-            if not fpath.is_file() or rec.size_bytes > 512_000:
+            if size > 512_000 or not fpath.is_file():
                 continue
             try:
                 content = fpath.read_text(encoding="utf-8", errors="ignore")

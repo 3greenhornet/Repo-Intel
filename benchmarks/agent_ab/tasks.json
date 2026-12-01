@@ -1,0 +1,150 @@
+[
+ {
+  "id": "T1",
+  "repo": "repointel",
+  "q": "In RepoIntel, where is the circuit breaker's half-open state handled, so that only one probe request reaches ICE after the cooldown? Name the file, the class, and the mechanism that lets exactly one caller through.",
+  "keys": [
+   [
+    "ice_client.py"
+   ],
+   [
+    "IceClient"
+   ],
+   [
+    "blocking=False",
+    "non-blocking",
+    "acquire(",
+    "_probe_lock",
+    "probe lock",
+    "probe_lock"
+   ]
+  ]
+ },
+ {
+  "id": "T2",
+  "repo": "repointel",
+  "q": "In RepoIntel's ICE client, what happens to a write that ICE answers with HTTP 400, and what happens to one answered with HTTP 503? Name the status values returned.",
+  "keys": [
+   [
+    "rejected"
+   ],
+   [
+    "queued_offline",
+    "queued offline",
+    "outbox"
+   ]
+  ]
+ },
+ {
+  "id": "T3",
+  "repo": "repointel",
+  "q": "In RepoIntel, which function decides whether an LLM answer counts as an abstention (not enough evidence)? Give the file and function name.",
+  "keys": [
+   [
+    "is_abstention"
+   ],
+   [
+    "query_pipeline.py"
+   ]
+  ]
+ },
+ {
+  "id": "T4",
+  "repo": "repointel",
+  "q": "In RepoIntel's keyword (BM25) search, which function splits identifiers like getUserToken into separate words? Give the file and function name.",
+  "keys": [
+   [
+    "tokenize_code"
+   ],
+   [
+    "lexical.py"
+   ]
+  ]
+ },
+ {
+  "id": "T5",
+  "repo": "ice",
+  "q": "In ICE, how are duplicate per-case event sequence numbers prevented when two writers append events concurrently? Name the function and the exact Postgres mechanism.",
+  "keys": [
+   [
+    "_emit_event"
+   ],
+   [
+    "pg_advisory_xact_lock",
+    "advisory lock",
+    "advisory_xact_lock"
+   ]
+  ]
+ },
+ {
+  "id": "T6",
+  "repo": "ice",
+  "q": "In ICE's semantic search router, what is the default margin below which the router abstains, and which environment variable overrides it? Give the file.",
+  "keys": [
+   [
+    "0.015"
+   ],
+   [
+    "ROUTER_MIN_MARGIN"
+   ],
+   [
+    "router.py"
+   ]
+  ]
+ },
+ {
+  "id": "T7",
+  "repo": "ice",
+  "q": "In ICE, which function reads source snippets from RepoIntel's repositories safely? Name it and its file, and list at least three kinds of path or file it refuses.",
+  "keys": [
+   [
+    "get_file_snippet"
+   ],
+   [
+    "repointel_client.py"
+   ],
+   {
+    "min": 3,
+    "of": [
+     [
+      "traversal",
+      ".."
+     ],
+     [
+      "symlink"
+     ],
+     [
+      "unc"
+     ],
+     [
+      "drive"
+     ],
+     [
+      "absolute"
+     ],
+     [
+      ".env",
+      "secret",
+      "credential"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "id": "T8",
+  "repo": "ice",
+  "q": "When RepoIntel sends ICE a FindingDetected webhook event WITHOUT a case_id, what does ICE do and which response fields show it? Give the route file.",
+  "keys": [
+   [
+    "flagged_for_investigation"
+   ],
+   [
+    "investigation_opened"
+   ],
+   [
+    "repointel.py"
+   ]
+  ]
+ }
+]

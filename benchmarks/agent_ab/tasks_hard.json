@@ -1,0 +1,20 @@
+[
+ {"id": "H1", "repo": "ice",
+  "q": "In ICE, the single function that appends an entry to a case's history log is about to change its signature. Which modules in ice/case_engine call it? Name the function and list as many calling modules as you can (at least five).",
+  "keys": [["_emit_event"], {"min": 5, "of": [["action.py"], ["case.py"], ["causal.py"], ["claim.py"], ["contradiction.py"], ["decision.py"], ["evidence.py"], ["goals.py"], ["hypothesis.py"], ["induction.py"], ["information_gap.py"], ["investigation_thread.py"], ["plan.py"], ["predictions.py"], ["research.py"], ["workspace.py"]]}]},
+ {"id": "H2", "repo": "repointel",
+  "q": "In RepoIntel, when two different analyzers report the same problem at the same place, where is that merged so people see it only once? Give the file and the function names involved.",
+  "keys": [["_dedupe_findings"], ["main.py"]]},
+ {"id": "H3", "repo": "ice",
+  "q": "In ICE, when an investigation step needs to look something up, where is it decided whether to search the internet or the project's own source code? Name the module and the main class or function, and say what happens when it is unsure.",
+  "keys": [["router.py"], ["SemanticRouter", "get_router", "route("], ["keyword", "regex", "fallback", "fall back", "abstain"]]},
+ {"id": "H4", "repo": "repointel",
+  "q": "In RepoIntel, which code makes sure that editing only a comment or the formatting of a file does not cause its functions to be indexed again? Give the file and the function.",
+  "keys": [["incremental.py"], ["compute_ast_fingerprint", "fingerprint"]]},
+ {"id": "H5", "repo": "ice",
+  "q": "In ICE, if the same news article is saved five times as evidence, what stops it from counting as five independent pieces of support? Give the file, the function, and the similarity threshold.",
+  "keys": [["evidence.py"], ["_detect_duplicate_cluster", "duplicate_cluster", "duplicate cluster"], ["0.95"]]},
+ {"id": "H6", "repo": "repointel",
+  "q": "In RepoIntel, when code sends something to ICE without saying which investigation it belongs to, how is the target investigation chosen? Give the file and method, and describe the order of fallbacks.",
+  "keys": [["ice_client.py"], ["resolve_case_id"], ["ICE_DEFAULT_CASE_ID", "default case id"], ["ICE_DEFAULT_CASE_TITLE", "RepoIntel workspace", "title"]]}
+]

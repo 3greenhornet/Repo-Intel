@@ -1,0 +1,24 @@
+{
+ "mcpServers": {
+  "repointel": {
+   "command": "C:/claude.env/intel-ice-workspace/.venv/Scripts/python.exe",
+   "args": [
+    "-m",
+    "app.core.mcp.server"
+   ],
+   "cwd": "C:/claude.env/intel-ice-workspace/repointel-ai-2/backend",
+   "env": {
+    "PYTHONPATH": "C:/claude.env/intel-ice-workspace/repointel-ai-2/backend",
+    "ICE_URL": "http://127.0.0.1:8001",
+    "REPOINTEL_DATA_DIR": "C:/claude.env/intel-ice-workspace/repointel-ai-2/data",
+    "GRAPH_STORE": "sqlite",
+    "RELATIONAL_STORE": "sqlite",
+    "HF_HOME": "C:/claude.env/intel-ice-workspace/.cache/huggingface",
+    "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+    "OLLAMA_API_BASE": "http://127.0.0.1:11435",
+    "PYTHONIOENCODING": "utf-8",
+    "LOG_STREAM": "stderr"
+   }
+  }
+ }
+}

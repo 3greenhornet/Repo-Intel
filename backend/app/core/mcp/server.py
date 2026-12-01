@@ -49,8 +49,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-from app.core.knowledge.knowledge_service import Phase1Pipeline  # noqa: E402
-from app.core.reasoning.query_pipeline import Phase2Pipeline  # noqa: E402
+# FIX-MCP-04: the pipelines (networkx, models, …) are imported lazily in _pipelines(). Importing them
+# here took ~6 s before `initialize` could be answered, 9–25 s under load, and a benchmark run saw
+# Claude Code give up on the server ("MCP servers failed to connect").
+from typing import TYPE_CHECKING  # noqa: E402
+
+if TYPE_CHECKING:  # pragma: no cover
+    from app.core.knowledge.knowledge_service import Phase1Pipeline
+    from app.core.reasoning.query_pipeline import Phase2Pipeline
 from app.utils.logger import get_logger  # noqa: E402
 
 logger = get_logger("repointel.mcp")
@@ -85,7 +91,7 @@ TOOLS = [
     {"name": "file_outline", "description": "Functions, classes and signatures of one file (no file body).",
      "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "file_path": {"type": "string"}},
                      "required": ["repo_id", "file_path"]}},
-    {"name": "read_lines", "description": "Read an exact 1-indexed line range of a repository file (max 400 lines).",
+    {"name": "read_lines", "description": "Read an exact 1-indexed line range of a repository file (max 400 lines). Arguments: file_path, start_line, end_line.",
      "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}, "file_path": {"type": "string"},
                                                       "start_line": {"type": "integer"}, "end_line": {"type": "integer"}},
                      "required": ["repo_id", "file_path", "start_line", "end_line"]}},
@@ -101,7 +107,7 @@ TOOLS = [
          "repo_id": {"type": "string"}, "finding_id": {"type": "string"}}}},
     {"name": "get_architecture", "description": "Get repository architecture overview (files, hubs, call edges).",
      "inputSchema": {"type": "object", "properties": {"repo_id": {"type": "string"}}}},
-    {"name": "get_impact", "description": "Calculate blast radius and downstream callers of changing a symbol.",
+    {"name": "get_impact", "description": "What breaks if a symbol changes: direct AND indirect callers (callers of callers) with file paths, from the code graph. Use for impact / refactoring / signature-change questions.",
      "inputSchema": {"type": "object", "properties": {
          "repo_id": {"type": "string"}, "symbol": {"type": "string"}},
          "required": ["repo_id", "symbol"]}},
@@ -110,7 +116,7 @@ TOOLS = [
          "repo_id": {"type": "string"},
          "category": {"type": "string", "enum": ["vulnerability", "bug", "code_smell", "all"]}},
          "required": ["repo_id"]}},
-    {"name": "find_symbol_references", "description": "Look up callers, callees, and definition of a symbol.",
+    {"name": "find_symbol_references", "description": "WHO CALLS a function/class (and what it calls), across all files, from the code graph: one call returns every caller with file and function. Use this instead of grepping for call sites.",
      "inputSchema": {"type": "object", "properties": {
          "repo_id": {"type": "string"}, "symbol": {"type": "string"}},
          "required": ["repo_id", "symbol"]}},
@@ -182,13 +188,16 @@ DISCOVERY = {
     "deprecated": ["initialize"],
 }
 
-_phase1: Phase1Pipeline | None = None
-_phase2: Phase2Pipeline | None = None
+_phase1: "Phase1Pipeline | None" = None
+_phase2: "Phase2Pipeline | None" = None
 
 
-def _pipelines() -> tuple[Phase1Pipeline, Phase2Pipeline]:
+def _pipelines() -> "tuple[Phase1Pipeline, Phase2Pipeline]":
     global _phase1, _phase2
     if _phase1 is None:
+        from app.core.knowledge.knowledge_service import Phase1Pipeline
+        from app.core.reasoning.query_pipeline import Phase2Pipeline
+
         _phase1 = Phase1Pipeline()
         _phase2 = Phase2Pipeline(_phase1)
     return _phase1, _phase2
@@ -203,10 +212,14 @@ def _compact(rows: list[dict], limit: int) -> list[dict]:
     return [{k: (str(r.get(k))[:240] if k == "message" else r.get(k)) for k in _COMPACT_KEYS} for r in rows[:limit]]
 
 
-def _agent_tool(phase1, phase2, tool: str, args: dict, repo_id: str) -> dict:
+def _agent_tool(phase1, phase2, tool: str, args: dict, repo_id: str, *, needs_index: bool = True) -> dict:
     from app.core.agent.tools import ToolExecutor
 
-    phase1.restore_knowledge(repo_id)
+    # FIX-MCP-03: grep_code, read_lines and file_outline only read files on disk (root from the DB) and the
+    # SQLite graph. Restoring the vector index + models for them made the first call of every fresh
+    # agent session take minutes (grep_code measured 312 s); only search_code needs the index.
+    if needs_index:
+        phase1.restore_knowledge(repo_id)
     out = ToolExecutor(phase1, phase2).execute(tool, args, repo_id)
     return {"content": [{"type": "text", "text": json.dumps(out, default=str)}]}
 
@@ -219,16 +232,24 @@ def handle_tool(name: str, arguments: dict) -> dict:
         return _agent_tool(phase1, phase2, "search_code",
                            {"query": arguments["query"], "top_k": min(int(arguments.get("top_k", 5)), 15)}, repo_id)
     if name == "file_outline":
-        return _agent_tool(phase1, phase2, "get_file_outline", {"file_path": arguments["file_path"]}, repo_id)
+        return _agent_tool(phase1, phase2, "get_file_outline", {"file_path": arguments["file_path"]}, repo_id,
+                           needs_index=False)
     if name == "read_lines":
-        start = max(1, int(arguments.get("start_line", 1)))
-        end = min(int(arguments.get("end_line", start + 120)), start + 399)
+        # FIX-MCP-05: agents send start/end/path; ignoring them returned the file from line 1 (8.9k chars
+        # of the wrong lines in the benchmark) and a missing file_path crashed with a bare KeyError.
+        fp = arguments.get("file_path") or arguments.get("path") or arguments.get("file")
+        if not fp:
+            return {"content": [{"type": "text", "text": "read_lines needs file_path, start_line, end_line"}]}
+        arguments = {**arguments, "file_path": fp}
+        start = max(1, int(arguments.get("start_line", arguments.get("start", 1))))
+        end = min(int(arguments.get("end_line", arguments.get("end", start + 120))), start + 399)
         return _agent_tool(phase1, phase2, "read_file_lines",
-                           {"file_path": arguments["file_path"], "start_line": start, "end_line": end}, repo_id)
+                           {"file_path": arguments["file_path"], "start_line": start, "end_line": end}, repo_id,
+                           needs_index=False)
     if name == "grep_code":
         return _agent_tool(phase1, phase2, "search_exact",
                            {"pattern": arguments["pattern"], "path_prefix": arguments.get("path_prefix", ""),
-                            "max_matches": 50}, repo_id)
+                            "max_matches": 50}, repo_id, needs_index=False)
 
     if name == "query_repository":
         phase1.restore_knowledge(repo_id)

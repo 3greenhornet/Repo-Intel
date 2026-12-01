@@ -1,0 +1,25 @@
+H2 repointel rep0 correct=True in=119159 out=601 turns=3 $0.0683 69.8s err=False
+H1 repointel rep0 correct=True in=159860 out=1034 turns=5 $0.0857 89.4s err=False
+H3 repointel rep0 correct=True in=166741 out=1103 turns=5 $0.0893 103.5s err=False
+H4 repointel rep0 correct=True in=160947 out=1115 turns=6 $0.0823 95.4s err=False
+H2 guided    rep0 correct=True in=116266 out=493 turns=3 $0.0554 348.1s err=False
+H1 guided    rep0 correct=True in=439372 out=2204 turns=12 $0.1138 455.3s err=False
+H5 repointel rep0 correct=True in=125931 out=1267 turns=5 $0.0932 108.5s err=False
+H3 guided    rep0 correct=True in=160348 out=967 turns=4 $0.0759 440.9s err=False
+H5 guided    rep0 correct=True in=163361 out=1149 turns=5 $0.0901 96.6s err=False
+H6 repointel rep0 correct=True in=161334 out=973 turns=4 $0.0812 107.9s err=False
+H6 guided    rep0 correct=True in=157660 out=915 turns=4 $0.0753 96.3s err=False
+H1 repointel rep1 correct=True in=157407 out=956 turns=5 $0.0760 122.9s err=False
+H1 guided    rep1 correct=True in=196703 out=1097 turns=6 $0.0824 130.5s err=False
+H2 repointel rep1 correct=True in=119183 out=684 turns=3 $0.0692 76.8s err=False
+H2 guided    rep1 correct=True in=208062 out=895 turns=5 $0.0921 88.7s err=False
+H3 repointel rep1 correct=True in=167798 out=1350 turns=6 $0.0936 133.8s err=False
+H4 guided    rep0 correct=True in=118963 out=784 turns=4 $0.0663 609.1s err=False
+H4 repointel rep1 correct=True in=115569 out=614 turns=3 $0.0543 121.5s err=False
+H4 guided    rep1 correct=True in=161641 out=875 turns=4 $0.0824 125.0s err=False
+H5 guided    rep1 correct=True in=206735 out=1160 turns=5 $0.0976 147.6s err=False
+H5 repointel rep1 correct=True in=201243 out=1397 turns=6 $0.0911 175.1s err=False
+H6 repointel rep1 correct=True in=119414 out=846 turns=3 $0.0731 104.5s err=False
+H6 guided    rep1 correct=True in=157291 out=906 turns=4 $0.0705 70.1s err=False
+H3 guided    rep1 correct=True in=160297 out=843 turns=4 $0.0755 525.1s err=False
+results: C:\claude.env\intel-ice-workspace\repointel-ai-2\benchmarks\agent_ab\results\runs_20261201T174600.jsonl

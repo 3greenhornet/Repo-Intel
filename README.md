@@ -95,7 +95,8 @@ All numbers below were measured on a laptop CPU, with no GPU.
 
 | What | Result | Source |
 |---|---|---|
-| MCP tools vs grep-and-read (6 code-location questions on this repo) | **92% fewer context tokens** (17k vs 218k); right file found **5/6 vs 3/6** | `backend/scripts/measure_mcp_savings.py`, CHANGELOG 1.8.0 |
+| **Real coding agent** (headless Claude Code, Sonnet) with RepoIntel's MCP tools vs Read/Grep/Glob only: 6 questions that describe behaviour without naming the code, 2 runs each | Correct 12/12 vs 12/12. **16% fewer input tokens, 24% fewer output tokens, 3.9 vs 5.0 turns.** Biggest wins on meaning questions: −50% ("what stops a duplicate article counting five times"), −31% (search-routing question). Slower per run (103 s vs 75 s) because search runs on CPU | `benchmarks/agent_ab/` |
+| MCP tools vs grep-and-read, **simulated** (6 code-location questions; scripted baseline greps and reads the 3 top files in full; tokens estimated as characters ÷ 4) | 17k vs 218k estimated context tokens; right file in context 5/6 vs 3/6. A naive baseline: this is an upper bound, not a real-agent measurement | `backend/scripts/measure_mcp_savings.py` |
 | Reranker benchmark (FlashRank, CPU) | MRR 1.0, nDCG@4 1.0, ~104 ms warm | CHANGELOG |
 | Cross-service load test with ICE (2000 mixed requests, concurrency 40) | 0 errors, p50 258 ms, p95 896 ms, ~111 req/s | `scripts/integration_smoke.py` (workspace) |
 | ICE unreachable | 1000 of 1000 writes queued to the durable outbox, nothing lost; bridge calls ~5 ms once the circuit breaker is open | same |
