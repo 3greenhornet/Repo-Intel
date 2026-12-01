@@ -2,6 +2,34 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.9.2] — Fewer tokens per agent question - 2026-12-02
+
+Users pay in usage limits, not seconds, so these changes trade nothing for speed and cut tokens.
+
+- **FIX-MCP-06: graph tools returned raw storage rows.** `find_symbol_references` dumped every impact row
+  (ids, call paths, counts, relation fields) and computed a whole architecture summary for one number: 42,433
+  characters (~12k tokens) for ICE's `_emit_event` in the benchmark. It now returns direct callers grouped by
+  file (names only), counts, and what the symbol calls: 1,602 characters (−96%), same 19 caller files.
+  `get_impact` returns direct and indirect callers (depth ≤ 3) grouped the same way, capped with an `omitted`
+  count. `list_gaps` rows go through `_compact`. `grep_code` groups matches by file as `"line: text"`
+  (the path and three JSON keys were repeated per match): 5,486 → 2,688 characters (−51%) on the same query. Graph tools no longer restore the vector index when the
+  graph store is SQLite (0.02 s instead of a model load). Tests: `test_mcp_compact.py`.
+- **FIX-MCP-07: core tools load up front.** The six compact core tools (`search_code`, `grep_code`,
+  `read_lines`, `file_outline`, `find_symbol_references`, `get_impact`, ~600 tokens of schemas) carry
+  `_meta: {"anthropic/alwaysLoad": true}`, so Claude Code includes them without a `ToolSearch` turn; every
+  other tool, and other servers' tools, stay deferred. Clients that don't know the key ignore it.
+- **Measured result** (6 hard questions × 2, Sonnet, Claude Code defaults, `results/summary_v192.md`):
+  12/12 correct in both arms; input tokens per question 118k vs 170k without RepoIntel (−30% mean; paired
+  −23% mean, −29% median), output 787 vs 1,039, 3.5 vs 5.0 turns, and the same time (76 s vs 75 s). Against
+  1.9.1's guided arm: −18% tokens and 27 s faster. Answer key H4 widened to accept
+  `compute_ast_structural_hash` (the function `compute_ast_fingerprint` wraps); all runs regraded, no
+  other result changed.
+- **Benchmark: `--tool-search` (measured, not recommended).** Claude Code defers MCP tools behind a
+  `ToolSearch` call, which costs one turn (~38k tokens) per question. `run_ab.py --tool-search auto:5` sets
+  `ENABLE_TOOL_SEARCH` to load tools up front instead, but that also loads Claude Code's own deferred
+  tools: the fixed context grew from ~38k to ~61k tokens on *every* turn, and the guided arm used +33% input
+  tokens (12 runs, `results/runs_20261201T195710.jsonl`). Keep the default.
+
 ## [1.9.1] — Fixes found by measuring a real coding agent - 2026-12-01
 
 Found with `benchmarks/agent_ab/` (headless Claude Code, fresh session per run, with and without these MCP tools;

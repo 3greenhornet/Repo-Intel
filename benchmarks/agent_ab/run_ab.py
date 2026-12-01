@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures as cf
 import json
+import os
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -68,15 +69,18 @@ def grade(answer: str, keys: list) -> tuple[bool, int, int]:
     return hit == len(keys), hit, len(keys)
 
 
-def run_one(task: dict, arm: str, rep: int, model: str, cfg: Path) -> dict:
+def run_one(task: dict, arm: str, rep: int, model: str, cfg: Path, tool_search: str = "") -> dict:
     allowed = BASE_TOOLS + ({"none": [], "repointel": ["mcp__repointel"],
                              "both": ["mcp__repointel", "mcp__ice"], "guided": ["mcp__repointel"]}[arm])
     cmd = [str(CLAUDE), "-p", "--output-format", "json", "--model", model,
            "--strict-mcp-config", "--mcp-config", str(cfg),
            "--allowedTools", ",".join(allowed), "--disallowedTools", ",".join(DENY),
            "--max-turns", "30"]  # prompt goes via stdin: newlines in a .cmd argument cut the command line
+    env = dict(os.environ)
+    if tool_search:  # e.g. auto:5 loads a small tool list up front instead of spending a ToolSearch turn
+        env["ENABLE_TOOL_SEARCH"] = tool_search
     t0 = time.monotonic()
-    proc = subprocess.run(cmd, cwd=WORKSPACE, input=prompt_for(task, arm), capture_output=True, text=True, encoding="utf-8",
+    proc = subprocess.run(cmd, cwd=WORKSPACE, env=env, input=prompt_for(task, arm), capture_output=True, text=True, encoding="utf-8",
                           errors="replace", timeout=900)
     wall = time.monotonic() - t0
     try:
@@ -99,6 +103,7 @@ def run_one(task: dict, arm: str, rep: int, model: str, cfg: Path) -> dict:
         "is_error": bool(out.get("is_error")),
         "answer": answer,
         "session_id": out.get("session_id"),
+        "tool_search": tool_search or "default",
     }
     row["total_input_tokens"] = row["input_tokens"] + row["cache_creation_tokens"] + row["cache_read_tokens"]
     return row
@@ -112,6 +117,7 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--tasks", default="")
     ap.add_argument("--task-file", default="tasks.json")
+    ap.add_argument("--tool-search", default="", help="ENABLE_TOOL_SEARCH for the agent. auto:5 measured +33%% tokens (CHANGELOG 1.9.2): leave unset")
     a = ap.parse_args()
     RESULTS.mkdir(exist_ok=True)
     tasks = json.loads((HERE / a.task_file).read_text(encoding="utf-8"))
@@ -123,7 +129,7 @@ def main() -> None:
     out_path = RESULTS / f"runs_{stamp}.jsonl"
     jobs = [(t, arm, r) for r in range(a.reps) for t in tasks for arm in arms]
     with cf.ThreadPoolExecutor(a.jobs) as ex, out_path.open("w", encoding="utf-8") as fh:
-        futs = {ex.submit(run_one, t, arm, r, a.model, cfgs[arm]): (t["id"], arm, r) for t, arm, r in jobs}
+        futs = {ex.submit(run_one, t, arm, r, a.model, cfgs[arm], a.tool_search): (t["id"], arm, r) for t, arm, r in jobs}
         for f in cf.as_completed(futs):
             row = f.result()
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")

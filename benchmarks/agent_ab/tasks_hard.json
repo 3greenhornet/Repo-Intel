@@ -10,7 +10,7 @@
   "keys": [["router.py"], ["SemanticRouter", "get_router", "route("], ["keyword", "regex", "fallback", "fall back", "abstain"]]},
  {"id": "H4", "repo": "repointel",
   "q": "In RepoIntel, which code makes sure that editing only a comment or the formatting of a file does not cause its functions to be indexed again? Give the file and the function.",
-  "keys": [["incremental.py"], ["compute_ast_fingerprint", "fingerprint"]]},
+  "keys": [["incremental.py"], ["compute_ast_fingerprint", "fingerprint", "compute_ast_structural_hash", "structural_hash", "filter_structurally_modified_files"]]},
  {"id": "H5", "repo": "ice",
   "q": "In ICE, if the same news article is saved five times as evidence, what stops it from counting as five independent pieces of support? Give the file, the function, and the similarity threshold.",
   "keys": [["evidence.py"], ["_detect_duplicate_cluster", "duplicate_cluster", "duplicate cluster"], ["0.95"]]},

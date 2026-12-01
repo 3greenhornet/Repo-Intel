@@ -83,3 +83,65 @@ def test_server_module_imports_without_the_pipelines():
     out = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
                          capture_output=True, text=True, timeout=120)
     assert out.stdout.strip().endswith("False"), out.stdout + out.stderr
+
+
+def _graph_store(tmp_path):
+    from app.core.storage.sqlite_graph_store import SQLiteGraphStore
+    store = SQLiteGraphStore(tmp_path / "g.db")
+    c = store.conn
+    nodes = [("f::emit::1", "emit", "Function", "a.py"), ("f::helper::9", "helper", "Function", "a.py")]
+    nodes += [(f"f::caller{i}::1", f"caller{i}", "Function", f"m{i % 4}.py") for i in range(30)]
+    nodes += [("f::top::1", "top", "Function", "z.py")]
+    for nid, qn, et, fp in nodes:
+        c.execute("INSERT INTO nodes (id, qualified_name, entity_type, file_path) VALUES (?,?,?,?)",
+                  (nid, qn, et, fp))
+    edges = [(f"f::caller{i}::1", "f::emit::1") for i in range(30)]
+    edges += [("f::top::1", "f::caller0::1"), ("f::emit::1", "f::helper::9")]
+    for s, t in edges:
+        c.execute("INSERT INTO edges (source_id, target_id, edge_type) VALUES (?,?,'CALLS')", (s, t))
+    c.commit()
+    return store
+
+
+def test_graph_tools_are_compact_and_skip_the_vector_restore(tmp_path, monkeypatch):
+    """FIX-MCP-06: grouped by file, names only, no vector-index restore for the SQLite graph."""
+    store = _graph_store(tmp_path)
+    p1 = SimpleNamespace(graph_store=store,
+                         restore_knowledge=lambda *_: (_ for _ in ()).throw(AssertionError("restored")))
+    monkeypatch.setattr(store, "get_impact_analysis", lambda _r, s: store.trace_impact_radius(s))
+    monkeypatch.setattr(server, "_pipelines", lambda: (p1, SimpleNamespace()))
+
+    refs = json.loads(server.handle_tool("find_symbol_references", {"repo_id": "r", "symbol": "emit"})
+                      ["content"][0]["text"])
+    assert refs["direct_count"] == 30 and refs["direct_files"] == 4
+    assert sorted(refs["direct_callers"]["m0.py"])[:2] == ["caller0", "caller12"]
+    assert refs["calls"] == ["helper"] and "indirect_callers" not in refs
+
+    imp = json.loads(server.handle_tool("get_impact", {"repo_id": "r", "symbol": "emit"})
+                     ["content"][0]["text"])
+    assert imp["indirect_callers"] == {"z.py": ["top"]} and imp["direct_count"] == 30
+    raw = json.dumps(store.trace_impact_radius("emit"))
+    assert len(json.dumps(imp)) < len(raw) / 4
+
+
+def test_graph_summary_caps_and_reports_omitted():
+    rows = [{"name": f"f{i}", "file_path": "a.py", "path_length": 1} for i in range(10)]
+    out = server._graph_summary(rows, max_depth=1, cap=3)
+    assert out["direct_callers"] == {"a.py": ["f0", "f1", "f2"]} and out["omitted"] == 7
+
+
+def test_grep_results_are_grouped_by_file():
+    rows = [{"file": "pkg/very/long/path/module.py", "line": i, "text": "        call_it(x)"} for i in range(40)]
+    raw = {"content": [{"type": "text", "text": json.dumps({"matches": rows, "truncated": False})}]}
+    out = json.loads(server._group_grep(raw)["content"][0]["text"])
+    assert out["truncated"] is False and out["matches"]["pkg/very/long/path/module.py"][0] == "0: call_it(x)"
+    assert len(json.dumps(out)) < len(raw["content"][0]["text"]) * 0.6
+    err = {"content": [{"type": "text", "text": json.dumps({"matches": [], "error": "pattern is required"})}]}
+    assert json.loads(server._group_grep(err)["content"][0]["text"])["error"] == "pattern is required"
+
+
+def test_core_tools_ask_to_be_loaded_up_front():
+    """FIX-MCP-07: only the compact core tools skip the client's ToolSearch turn; their schemas stay small."""
+    marked = [t for t in server.TOOLS if (t.get("_meta") or {}).get("anthropic/alwaysLoad")]
+    assert {t["name"] for t in marked} == set(server.CORE_TOOLS)
+    assert len(json.dumps(marked)) < 6000   # ~1.5k tokens per turn, vs ~38k for the extra turn it saves

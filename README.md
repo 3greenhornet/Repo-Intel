@@ -95,7 +95,7 @@ All numbers below were measured on a laptop CPU, with no GPU.
 
 | What | Result | Source |
 |---|---|---|
-| **Real coding agent** (headless Claude Code, Sonnet) with RepoIntel's MCP tools vs Read/Grep/Glob only: 6 questions that describe behaviour without naming the code, 2 runs each | Correct 12/12 vs 12/12. **16% fewer input tokens, 24% fewer output tokens, 3.9 vs 5.0 turns.** Biggest wins on meaning questions: −50% ("what stops a duplicate article counting five times"), −31% (search-routing question). Slower per run (103 s vs 75 s) because search runs on CPU | `benchmarks/agent_ab/` |
+| **Real coding agent** (headless Claude Code, Sonnet, default settings) with RepoIntel's MCP tools vs Read/Grep/Glob only: 6 questions that describe behaviour without naming the code, 2 runs each | Correct 12/12 vs 12/12. **30% fewer input tokens per question (118k vs 170k), 24% fewer output tokens, 3.5 vs 5.0 turns, same time (76 s vs 75 s).** Biggest wins on meaning questions: −50% to −74% ("what stops a duplicate article counting five times") | `benchmarks/agent_ab/results/summary_v192.md` |
 | MCP tools vs grep-and-read, **simulated** (6 code-location questions; scripted baseline greps and reads the 3 top files in full; tokens estimated as characters ÷ 4) | 17k vs 218k estimated context tokens; right file in context 5/6 vs 3/6. A naive baseline: this is an upper bound, not a real-agent measurement | `backend/scripts/measure_mcp_savings.py` |
 | Reranker benchmark (FlashRank, CPU) | MRR 1.0, nDCG@4 1.0, ~104 ms warm | CHANGELOG |
 | Cross-service load test with ICE (2000 mixed requests, concurrency 40) | 0 errors, p50 258 ms, p95 896 ms, ~111 req/s | `scripts/integration_smoke.py` (workspace) |

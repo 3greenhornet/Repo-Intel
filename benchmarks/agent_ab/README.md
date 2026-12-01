@@ -49,3 +49,19 @@ See `results/summary_*.md`. Among other things, it found five RepoIntel bugs, al
 - the server started slowly;
 - `read_lines` ignored common argument names;
 - the graph tools had unclear descriptions.
+
+## Second pass: tokens (2026-12-02, CHANGELOG 1.9.2)
+Each turn re-sends the whole context (~38k tokens here), so turns cost far more than tool output. Reading the
+transcripts turn by turn showed one wasted turn per question: Claude Code loading RepoIntel's tools through
+`ToolSearch`. The core tools now ask to be loaded up front (`_meta anthropic/alwaysLoad`), and the graph and
+grep tools return compact, file-grouped results.
+
+| | none | guided, 1.9.1 | guided, 1.9.2 |
+|---|---|---|---|
+| Correct | 12/12 | 12/12 | 12/12 |
+| Input tokens / question | 169,550 | 143,135 | **118,159** |
+| Turns | 5.0 | 3.9 | 3.5 |
+| Time (s) | 75 | 103 | 76 |
+
+Measured and rejected: `ENABLE_TOOL_SEARCH=auto:5` (it loads all of Claude Code's deferred tools too; +33%).
+Output trimming alone changed totals by −1% (noise): fewer turns is the lever.

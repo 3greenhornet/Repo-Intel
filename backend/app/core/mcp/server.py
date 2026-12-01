@@ -178,6 +178,15 @@ TOOLS = [
          "required": ["topic"]}},
 ]
 
+# FIX-MCP-07: Claude Code hides MCP tools behind a ToolSearch call by default. Loading them first cost one
+# whole turn per question in the agent benchmark (~38k tokens: the full context is re-sent every turn), to
+# fetch ~1k tokens of schemas. These compact, LLM-free core tools ask to be loaded up front; the rest of
+# the list (and other servers' tools) stays deferred. Clients that don't know the key ignore `_meta`.
+CORE_TOOLS = ("search_code", "grep_code", "read_lines", "file_outline", "find_symbol_references", "get_impact")
+for _t in TOOLS:
+    if _t["name"] in CORE_TOOLS:
+        _t["_meta"] = {"anthropic/alwaysLoad": True}
+
 DISCOVERY = {
     "protocolVersion": PROTOCOL_VERSION,
     "serverInfo": {"name": "repointel-ai", "version": "1.1.0"},
@@ -210,6 +219,77 @@ def _compact(rows: list[dict], limit: int) -> list[dict]:
     """Finding rows without ids, hashes, timestamps and metadata (an agent
     needs where and what, not the storage record) -- ~4x fewer tokens."""
     return [{k: (str(r.get(k))[:240] if k == "message" else r.get(k)) for k in _COMPACT_KEYS} for r in rows[:limit]]
+
+
+def _ensure_graph(phase1, repo_id: str) -> None:
+    """FIX-MCP-06: the SQLite graph store is always on disk; restoring the vector index and models just
+    to answer a graph question cost seconds to minutes per fresh session. Only in-memory stores
+    (networkx, loaded from a pickle) need the restore."""
+    if getattr(phase1.graph_store, "conn", None) is None:
+        phase1.restore_knowledge(repo_id)
+
+
+def _by_file(rows: list[dict], cap: int) -> tuple[dict[str, list[str]], int]:
+    """Callers grouped by file, names only: {file: [fn, ...]}. Returns (groups, names left out)."""
+    groups: dict[str, list[str]] = {}
+    kept = left = 0
+    for r in rows:
+        name = r.get("name") or str(r.get("node_id", ""))
+        names = groups.setdefault(r.get("file_path") or "?", [])
+        if name in names:
+            continue
+        if kept >= cap:
+            left += 1
+            continue
+        names.append(name)
+        kept += 1
+    return {f: n for f, n in groups.items() if n}, left
+
+
+def _graph_summary(rows: list[dict], *, max_depth: int, cap: int) -> dict:
+    """FIX-MCP-06: the raw impact rows (ids, paths, counts, relation, other) were ~12k tokens for one
+    hub function in the agent benchmark. An agent needs which functions in which files, nothing else."""
+    direct = [r for r in rows if r.get("path_length", 1) == 1]
+    indirect = [r for r in rows if 1 < r.get("path_length", 1) <= max_depth]
+    d, d_left = _by_file(direct, cap)
+    out: dict = {"direct_callers": d, "direct_count": len(direct),
+                 "direct_files": len({r.get("file_path") for r in direct})}
+    if max_depth > 1:
+        i, i_left = _by_file(indirect, cap)
+        out.update(indirect_callers=i, indirect_count=len(indirect))
+        d_left += i_left
+    if d_left:
+        out["omitted"] = d_left
+    return out
+
+
+def _callees(graph_store, symbol: str, limit: int = 30) -> list[str]:
+    conn = getattr(graph_store, "conn", None)
+    if conn is None:
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT t.qualified_name FROM edges e JOIN nodes s ON e.source_id = s.id "
+        "JOIN nodes t ON e.target_id = t.id WHERE e.edge_type = 'CALLS' "
+        "AND (s.id = ? OR s.qualified_name = ?) AND t.qualified_name != '' LIMIT ?",
+        (symbol, symbol, limit)).fetchall()
+    return [r[0] for r in rows]
+
+
+def _group_grep(res: dict) -> dict:
+    """FIX-MCP-06: grep matches as {file: ["line: text", ...]} -- the path and three JSON keys were repeated
+    on every match (~45% of a 50-match result). Leading indentation is dropped too."""
+    try:
+        data = json.loads(res["content"][0]["text"])
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+        return res
+    if not isinstance(data, dict) or not isinstance(data.get("matches"), list):
+        return res
+    groups: dict[str, list[str]] = {}
+    for m in data["matches"]:
+        groups.setdefault(m.get("file", "?"), []).append(f"{m.get('line')}: {str(m.get('text', '')).strip()}")
+    out = {k: v for k, v in data.items() if k != "matches"}
+    out["matches"] = groups
+    return {"content": [{"type": "text", "text": json.dumps(out, default=str)}]}
 
 
 def _agent_tool(phase1, phase2, tool: str, args: dict, repo_id: str, *, needs_index: bool = True) -> dict:
@@ -247,9 +327,10 @@ def handle_tool(name: str, arguments: dict) -> dict:
                            {"file_path": arguments["file_path"], "start_line": start, "end_line": end}, repo_id,
                            needs_index=False)
     if name == "grep_code":
-        return _agent_tool(phase1, phase2, "search_exact",
-                           {"pattern": arguments["pattern"], "path_prefix": arguments.get("path_prefix", ""),
-                            "max_matches": 50}, repo_id, needs_index=False)
+        res = _agent_tool(phase1, phase2, "search_exact",
+                          {"pattern": arguments["pattern"], "path_prefix": arguments.get("path_prefix", ""),
+                           "max_matches": 50}, repo_id, needs_index=False)
+        return _group_grep(res)
 
     if name == "query_repository":
         phase1.restore_knowledge(repo_id)
@@ -277,9 +358,11 @@ def handle_tool(name: str, arguments: dict) -> dict:
             phase1.graph_store.get_architecture_summary(repo_id))}]}
 
     if name == "get_impact":
-        phase1.restore_knowledge(repo_id)
-        results = phase1.graph_store.get_impact_analysis(repo_id, arguments["symbol"])
-        return {"content": [{"type": "text", "text": json.dumps(results[:20], default=str)}]}
+        _ensure_graph(phase1, repo_id)
+        symbol = arguments["symbol"]
+        rows = phase1.graph_store.get_impact_analysis(repo_id, symbol)
+        return {"content": [{"type": "text", "text": json.dumps(
+            {"symbol": symbol, **_graph_summary(rows, max_depth=3, cap=80)}, default=str)}]}
 
     if name == "run_sast_scan":
         cat = arguments.get("category", "all")
@@ -295,17 +378,14 @@ def handle_tool(name: str, arguments: dict) -> dict:
         }
 
     if name == "find_symbol_references":
-        phase1.restore_knowledge(repo_id)
+        _ensure_graph(phase1, repo_id)
         symbol = arguments["symbol"]
-        impact = phase1.graph_store.get_impact_analysis(repo_id, symbol)
-        arch = phase1.graph_store.get_architecture_summary(repo_id)
-        return {
-            "content": [{"type": "text", "text": json.dumps({
-                "symbol": symbol,
-                "impacted_callers": impact,
-                "hub_degree": next((h[1] for h in arch.get("top_hub_symbols", []) if h[0] == symbol), 0),
-            }, default=str)}]
-        }
+        rows = phase1.graph_store.get_impact_analysis(repo_id, symbol)
+        out = {"symbol": symbol, **_graph_summary(rows, max_depth=1, cap=120),
+               "calls": _callees(phase1.graph_store, symbol)}
+        if not rows and not out["calls"]:
+            out["note"] = "no CALLS edges for this name; check the exact function name with grep_code"
+        return {"content": [{"type": "text", "text": json.dumps(out, default=str)}]}
 
     if name == "list_gaps":
         gap_type = arguments.get("gap_type", "all")
@@ -323,7 +403,7 @@ def handle_tool(name: str, arguments: dict) -> dict:
         return {"content": [{"type": "text", "text": json.dumps({
             "repo_id": repo_id, "gap_type": gap_type,
             "total": len(all_gaps), "by_type": by_type,
-            "findings": all_gaps[:50],
+            "findings": _compact(all_gaps, 50),  # FIX-MCP-06: raw rows were ~4x larger
         }, default=str)}]}
 
     if name == "get_health_score":

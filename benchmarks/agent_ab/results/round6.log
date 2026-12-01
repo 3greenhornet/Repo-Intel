@@ -1,0 +1,13 @@
+H2 guided    rep0 correct=True in=115802 out=552 turns=3 $0.1701 23.1s err=False
+H1 guided    rep0 correct=True in=159328 out=841 turns=5 $0.1881 130.5s err=False
+H3 guided    rep0 correct=True in=159428 out=1067 turns=6 $0.1182 118.4s err=False
+H4 guided    rep0 correct=False in=117890 out=687 turns=4 $0.1069 115.4s err=False
+H5 guided    rep0 correct=True in=119541 out=932 turns=4 $0.1152 114.1s err=False
+H6 guided    rep0 correct=True in=157268 out=928 turns=4 $0.1152 24.2s err=False
+H2 guided    rep1 correct=True in=155627 out=739 turns=4 $0.0627 27.6s err=False
+H1 guided    rep1 correct=True in=161418 out=949 turns=5 $0.0778 122.1s err=False
+H3 guided    rep1 correct=True in=161266 out=960 turns=5 $0.0803 111.3s err=False
+H4 guided    rep1 correct=True in=116890 out=554 turns=3 $0.0574 107.0s err=False
+H6 guided    rep1 correct=True in=157773 out=926 turns=4 $0.0726 23.7s err=False
+H5 guided    rep1 correct=True in=119118 out=839 turns=4 $0.0692 109.1s err=False
+results: C:\claude.env\intel-ice-workspace\repointel-ai-2\benchmarks\agent_ab\results\runs_20261201T201025.jsonl
