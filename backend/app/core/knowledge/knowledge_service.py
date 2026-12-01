@@ -98,6 +98,9 @@ class Phase1Pipeline:
             # Mark indexing BEFORE any other DB write (FIX-013)
             self.db.upsert_repository(snapshot, report["phases"]["ingestion"],
                                       status="indexing")
+            # FIX-INC-01: remember include/exclude patterns so incremental
+            # updates (and the scheduled self-audit) apply the same filter.
+            self._save_patterns(snapshot.repo_id, include_patterns, exclude_patterns)
 
             # ---- STEP 2: analysis (5 components) ------------------------------------
             t0 = time.monotonic()
@@ -301,6 +304,7 @@ class Phase1Pipeline:
             candidate_path = self._repo_paths.get(repo_id) or Path(repo_url).resolve()
             if candidate_path.exists() and not (candidate_path / ".git").exists():
                 delta = self._filesystem_delta(repo_id, candidate_path, last_commit)
+        delta = self._filter_delta(repo_id, delta)
         if delta.total_changes == 0:
             return {"repo_id": repo_id, "changes": 0, "status": "up-to-date"}
         self._apply_delta(repo_id, delta)
@@ -310,6 +314,63 @@ class Phase1Pipeline:
             "deleted": len(delta.deleted), "renamed": len(delta.renamed),
             "status": "updated",
         }
+
+    # ------------------------------------------------------------- patterns
+    def _save_patterns(self, repo_id: str, include: list[str] | None, exclude: list[str] | None) -> None:
+        import json as _json
+
+        try:
+            row = self.db.conn.execute("SELECT config FROM repositories WHERE id = ?", (repo_id,)).fetchone()
+            cfg = _json.loads(row[0]) if row and row[0] else {}
+            cfg.update({"include_patterns": list(include or []), "exclude_patterns": list(exclude or [])})
+            self.db.conn.execute("UPDATE repositories SET config = ? WHERE id = ?", (_json.dumps(cfg), repo_id))
+            self.db.conn.commit()
+        except Exception as exc:  # never fail a build over bookkeeping
+            logger.warning(f"could not store patterns for {repo_id}: {exc}")
+
+    def _patterns(self, repo_id: str) -> tuple[list[str], list[str]]:
+        import json as _json
+
+        try:
+            row = self.db.conn.execute("SELECT config FROM repositories WHERE id = ?", (repo_id,)).fetchone()
+            cfg = _json.loads(row[0]) if row and row[0] else {}
+        except Exception:
+            cfg = {}
+        return list(cfg.get("include_patterns") or []), list(cfg.get("exclude_patterns") or [])
+
+    def _filter_delta(self, repo_id: str, delta: DeltaSnapshot) -> DeltaSnapshot:
+        """Drop changes the repository's patterns exclude, and turn already-
+        indexed files that are now excluded into deletions (so a generated
+        dump that slipped in is removed on the next update)."""
+        from fnmatch import fnmatch
+
+        from app.core.ingestion.file_walker import DEFAULT_EXCLUDES, _is_excluded
+
+        include, exclude = self._patterns(repo_id)
+        excludes = list(DEFAULT_EXCLUDES) + exclude
+
+        def keep(path: str) -> bool:
+            p = path.replace("\\", "/")
+            if _is_excluded(p, excludes):
+                return False
+            return not include or any(fnmatch(p, pat) for pat in include)
+
+        from app.models.repository import FileChange
+
+        stale: list[FileChange] = []
+        if hasattr(self.db, "get_indexed_file_hashes"):
+            for path in self.db.get_indexed_file_hashes(repo_id):
+                if not keep(path):
+                    stale.append(FileChange(path=path, status="D"))
+        deleted = {c.path for c in delta.deleted}
+        return DeltaSnapshot(
+            repo_id=delta.repo_id,
+            added=[c for c in delta.added if keep(c.path)],
+            modified=[c for c in delta.modified if keep(c.path)],
+            deleted=list(delta.deleted) + [c for c in stale if c.path not in deleted],
+            renamed=[c for c in delta.renamed if keep(c.path)],
+            from_commit=delta.from_commit, to_commit=delta.to_commit,
+        )
 
     def _filesystem_delta(self, repo_id: str, repo_path: Path, last_commit: str) -> DeltaSnapshot:
         """Fallback incremental change detection for non-git local directories."""

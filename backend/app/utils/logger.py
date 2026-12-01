@@ -72,11 +72,15 @@ class JSONFormatter(logging.Formatter):
 
 
 def get_logger(name: str = "repointel") -> logging.Logger:
-    """Logger factory — JSON to stdout (LOG_FORMAT=json) or plain text."""
+    """Logger factory — JSON (LOG_FORMAT=json) or plain text, to stdout by
+    default. LOG_STREAM=stderr is required for the MCP stdio server, where
+    stdout is the JSON-RPC channel and any log line corrupts it."""
+    import os
+
     logger = logging.getLogger(name)
     if not logger.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        import os
+        stream = sys.stderr if os.environ.get("LOG_STREAM", "stdout").lower() == "stderr" else sys.stdout
+        handler = logging.StreamHandler(stream)
 
         if os.environ.get("LOG_FORMAT", "json") == "json":
             handler.setFormatter(JSONFormatter())

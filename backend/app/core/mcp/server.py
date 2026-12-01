@@ -35,6 +35,12 @@ dependencies; compatible with Claude Code / Pi style registration:
 """
 from __future__ import annotations
 
+import os as _os
+
+# stdio MCP: stdout is the protocol channel; every log line must go to stderr.
+# Set before any app module creates its logger.
+_os.environ.setdefault("LOG_STREAM", "stderr")
+
 import asyncio
 import json
 import os
@@ -50,6 +56,18 @@ from app.utils.logger import get_logger  # noqa: E402
 logger = get_logger("repointel.mcp")
 
 PROTOCOL_VERSION = "2026-07-28"  # stateless core revision
+
+# Version negotiation (MCP lifecycle): answer with the client's requested
+# version when we support it, else the latest stable one. Always replying
+# "2026-07-28" made current clients (MCP SDK 2.x speaks 2025-11-25) reject
+# the server at initialize.
+SUPPORTED_PROTOCOL_VERSIONS = ("2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+
+def negotiate_protocol(request: dict) -> str:
+    asked = str(((request.get("params") or {}).get("protocolVersion")) or "")
+    return asked if asked in SUPPORTED_PROTOCOL_VERSIONS else "2025-11-25"
+
 
 TOOLS = [
     {"name": "query_repository", "description": "Ask an evidence-grounded question about a repository.",
@@ -408,7 +426,7 @@ def dispatch(request: dict) -> dict | None:
     if method == "initialize":
         # Back-compat no-op: answer with server info, no session created.
         return {"jsonrpc": "2.0", "id": req_id, "result": {
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": negotiate_protocol(request),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "repointel-ai", "version": "1.1.0"},
             "deprecated": True,

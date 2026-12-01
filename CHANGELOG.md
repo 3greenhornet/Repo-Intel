@@ -2,6 +2,21 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.9.0] — MCP for coding agents, incremental-update patterns - 2026-12-01
+
+### Fixed
+- **FIX-MCP-02: the MCP server only worked with old clients.**
+  - `initialize` now negotiates the protocol version; it used to always answer 2026-07-28, which the MCP SDK 2.x client rejects.
+  - JSON log lines went to stdout, the JSON-RPC channel. `get_logger` honours `LOG_STREAM=stderr`, which the MCP server sets before any import.
+- **FIX-INC-01: incremental updates ignored the repository's exclude patterns.** The scheduled self-audit re-indexed Hari_Core and pulled a generated `repomix.md` dump back in.
+  - Patterns are now stored in `repositories.config` at build time.
+  - Every incremental delta is filtered through them.
+  - Indexed files that are now excluded are deleted.
+- **FIX-ICE-SYNC:** goal maturity sync timed out at 60 s, and RepoIntel reported "ICE is unreachable" while ICE was still working (it measured about 3 minutes on a busy laptop). The timeout is now `ICE_SYNC_TIMEOUT` (default 300 s).
+
+### Added
+- Workspace `.mcp.json` registers RepoIntel, ICE and the research library for Claude Code.
+
 ## [1.8.0] — Security fixes, real analyzers, a lifecycle-aware auditor, self-audit, compact MCP tools - 2026-11-28
 
 ### Security

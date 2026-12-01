@@ -811,8 +811,11 @@ class IceClient:
         return self._ok(status_code, body, "goal status")
 
     def sync_goal_maturity(self, goal_id: str, repo: Optional[str]) -> Dict[str, Any]:
-        status, body = self._request("POST", f"/goals/{goal_id}/maturity/sync",
-                                     params={"repo": repo}, timeout=max(self.timeout, 60.0))
+        # A maturity check runs goal decomposition, semantic search and graph
+        # queries; on a busy laptop it measured ~3 min, so 60 s made RepoIntel
+        # report "ICE is unreachable" while ICE was still working.
+        status, body = self._request("POST", f"/goals/{goal_id}/maturity/sync", params={"repo": repo},
+                                     timeout=max(self.timeout, float(os.getenv("ICE_SYNC_TIMEOUT", "300"))))
         return self._ok(status, body, "maturity sync")
 
     def web_research(self, case_id: str, query: str, include_github: bool = False,
