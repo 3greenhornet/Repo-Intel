@@ -29,6 +29,20 @@
         "RELATIONAL_STORE": "sqlite",
         "HF_HOME": "C:/claude.env/intel-ice-workspace/.cache/huggingface"
       }
+    },
+    "research-library": {
+      "command": "C:/claude.env/intel-ice-workspace/.venv/Scripts/python.exe",
+      "args": [
+        "-m",
+        "library.mcp_server"
+      ],
+      "cwd": "C:/claude.env/intel-ice-workspace/ICE-improved/research-library",
+      "env": {
+        "PYTHONPATH": "C:/claude.env/intel-ice-workspace/ICE-improved/research-library",
+        "LIBRARY_SOURCES": "<folder of your PDFs, read-only>",
+        "HF_HOME": "C:/claude.env/intel-ice-workspace/.cache/huggingface",
+        "PYTHONIOENCODING": "utf-8"
+      }
     }
   }
 }

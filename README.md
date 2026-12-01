@@ -18,17 +18,52 @@ investigations and project goals.
 
 ## What it does
 
-| | |
+### Understand a codebase
+| Feature | Where | |
+|---|---|---|
+| **Hybrid search** | `core/retrieval/` | Keyword search (BM25, code-aware tokenizer) + meaning search (embeddings) + call-graph search, merged with Reciprocal Rank Fusion and reordered by a cross-encoder reranker. An exact-symbol fast path answers "where is `foo` defined" instantly. |
+| **Code graph** | `core/parsing/`, `core/storage/` | tree-sitter parsing (Python, JavaScript, TypeScript) into a SQLite graph of files, classes, functions, `CONTAINS` and `calls` edges. |
+| **Impact analysis** | `GET /impact/{repo}` | "What breaks if I change this?": walks callers backwards through the graph. |
+| **Architecture view** | `GET /architecture/{repo}` | Module structure and dependencies. |
+| **Architecture rules** | `analysis/intent_checker.py` | Declare rules in `.repointel/architecture.yml` ("UI must not import the DB layer") and check them against the real call graph. Opt-in: `ENABLE_INTENT_LAYER=1`. |
+| **Git history and GitHub** | `ingestion/git_parser.py`, `github_client.py`, `issue_fetcher.py`, `analysis/history_intelligence.py` | Commits, authors, change hotspots, issues and pull requests become part of the knowledge base. A GitHub webhook triggers updates. |
+| **Incremental indexing** | `ingestion/incremental.py` | AST Merkle fingerprints: comment or formatting changes don't trigger re-indexing; only functions whose structure changed are re-embedded. Include/exclude patterns are stored per repo and reapplied on every update. |
+
+### Answer questions with evidence
+| Feature | Where | |
+|---|---|---|
+| **Grounded answers (RAG)** | `core/reasoning/`, `core/evidence/` | The LLM answers only from retrieved evidence, with citations (file, lines, commit, finding). An NLI model flags evidence that contradicts the answer. Abstains when evidence is insufficient. |
+| **Agentic exploration** | `core/agent/explorer.py` | When the first retrieval isn't enough, it detects the gap, reformulates the query and searches again, within budgets. |
+| **Investigator agent** | `agent/investigator.py`, `planner.py` | A tool-using agent (`POST /query/investigate`) that can break a complex question into steps. Planner opt-in: `ENABLE_GOAL_DECOMPOSITION=1`. |
+| **Streaming** | `POST /query/stream` | Answers stream token by token (Server-Sent Events). |
+| **Memory of past questions** | `GET /repos/{id}/queries` | Every query is stored; later questions can use earlier investigations as background. |
+| **LLM fallback chain** | `reasoning/llm_client.py` | LiteLLM across several free-tier providers in turn, with a local Ollama model last, so a single provider's outage or quota doesn't stop answers. |
+
+### Find problems
+| Feature | Where | |
+|---|---|---|
+| **Static analysis** | `core/analysis/` | Built-in analyzer (SQL injection, `eval`, hard-coded secrets, weak hashes, bare `except`, …) plus ruff (incl. Bandit-derived rules), vulture (dead code), radon (complexity), gitleaks (secrets, values redacted), pip-audit (vulnerable dependencies) and Semgrep. SonarQube and CodeQL runners are included for when those servers exist. Findings are de-duplicated across analyzers. |
+| **Lifecycle auditor** | `analysis/audit_analyzer.py` | Finds design gaps that linters can't: entities that can be created but never removed, APIs with no authentication at all. |
+| **Gap analysis** | `analysis/gap_analyzer.py` | Untested modules, missing docstrings, stubs, unguarded I/O. Opt-in: `ENABLE_GAP_ANALYSIS=1`. |
+| **Risk prediction** | `analysis/quality_predictor.py`, `model_trainer.py` | scikit-learn models score which files are likely to be defect-prone, with a SHAP explanation of the factors (`/predictions/explain`). Train once with `scripts/train_quality_models.py`. |
+| **Health score** | `GET /repos/{id}/health-score` | A 0–100 score and A–F grade from findings by severity. |
+| **Recommendations and triage** | `/findings/{repo}/recommendations`, `PUT /repos/{id}/triage` | Prioritised fixes; mark findings open, dismissed or accepted risk. |
+| **Self-audit** | `core/selfaudit.py` | Scheduled re-index of local repos (`SELF_AUDIT_INTERVAL_HOURS`) that reports new and resolved findings and writes a report. |
+
+### Fix problems (beta)
+| Feature | Where | |
+|---|---|---|
+| **Improvement Lab** | `core/lab/` | Proposes a patch for a finding (built-in engines or aider), checks it against guards, and applies or reverts it **only on an explicit user action**. Revert refuses if files changed after apply. The Lab cannot edit its own guards, rules or benchmarks. |
+
+### Use it
+| Surface | |
 |---|---|
-| **Hybrid search** | Keyword search (BM25 with a code-aware tokenizer) + meaning search (embeddings) + call-graph search, merged with Reciprocal Rank Fusion, then reordered by a cross-encoder reranker. An exact-symbol fast path answers "where is `foo` defined" instantly. |
-| **Code understanding** | tree-sitter parsing (Python, JavaScript, TypeScript) into a SQLite code graph: files, classes, functions, `CONTAINS` and `calls` edges. Impact analysis: "what breaks if I change this?" |
-| **Incremental indexing** | AST Merkle fingerprints: comment or formatting changes don't trigger re-indexing; only functions whose structure changed are re-embedded. Include/exclude patterns are stored per repo and reapplied on every update. |
-| **Findings** | Built-in analyzer plus ruff (incl. Bandit-derived rules), vulture, radon, gitleaks, pip-audit and Semgrep, de-duplicated across analyzers, with a 0–100 health score. |
-| **Grounded answers** | Retrieval-augmented generation: the LLM answers only from retrieved evidence, with citations, an NLI check that flags contradictions, and a prompt-injection sanitizer on repository text. |
-| **MCP tools for agents** | 22 tools. `search_code`, `file_outline`, `read_lines` and `grep_code` make **no LLM call** and return compact results. |
-| **Dashboard** | Web UI at `/` (no build step, no CDN): repositories, findings, Q&A, architecture, ICE goals. |
-| **Improvement Lab (beta)** | Proposes a patch for a finding, checks it against guards, and applies or reverts only on an explicit user action. |
-| **Self-audit** | Scheduled re-index of local repos that reports new and resolved findings. |
+| **Dashboard** at `/` | Overview, Ask, Findings, Recommendations, Risk, Architecture, Health, Repositories, Lab and ICE pages. No build step, no CDN. |
+| **REST API** | 56 routes; interactive docs at `/docs`. |
+| **MCP server** | 22 tools for Claude Code, Cursor and similar. `search_code`, `file_outline`, `read_lines` and `grep_code` make **no LLM call** and return compact results; others cover findings, impact, architecture, health and ICE. |
+| **CLI scripts** | `scripts/`: build, ask, evaluate, train, run the agent, verify setup. |
+| **Evaluation framework** | `core/evaluation/`: four baselines (vector-only, graph-only, hybrid, full pipeline) with Recall@K, MRR, nDCG, groundedness and citation correctness (`scripts/run_eval.py`). |
+| **Operations** | JWT auth on write routes (`REQUIRE_AUTH`), per-IP rate limiting, log redaction, Prometheus `/metrics`, background ingestion jobs (`/jobs`). |
 
 ## How a question is answered
 
@@ -169,6 +204,10 @@ scripts/                 demo repo, build, ask, evaluation, setup checks
 config/semgrep/          Semgrep rules
 infra/                   docker-compose and deployment examples
 ```
+
+**Learn how it works from zero:** a step-by-step course (BM25 by hand, embeddings, RRF, parsing,
+Merkle-tree indexing, circuit breakers) lives in ICE's repository:
+[docs/learn](https://github.com/3greenhornet/ICE-Investigation-Continuity-Engine/tree/main/docs/learn).
 
 More detail: [ARCHITECTURE_2026.md](ARCHITECTURE_2026.md) (design),
 [SETUP.md](SETUP.md) (installation), [CHANGELOG.md](CHANGELOG.md) (every change and fix),
