@@ -377,15 +377,33 @@ class LitellmProvider(BaseProvider):
     name = "litellm"
     supports_streaming = True
 
-    # Same providers as ICE (case_engine/llm.py) in a rotated order, so the
-    # two services do not hit the same provider's rate limit at the same
-    # position of their chains. The local model is always last.
+    # FIX-LLM-01 (2026-12-02): free-tier pool, every model probed live. The old first model
+    # (openrouter llama-3.3-70b) was a PAID model and failed on credits. Quotas are per model on
+    # Groq and Gemini, so several models per provider add capacity. Same pool as ICE
+    # (case_engine/llm.py) in a different order: the two services never start on the same model.
+    # Missing keys are skipped, so the NVIDIA NIM / Cloudflare / Cohere slots switch on once their
+    # keys are in .env. The local model is always last.
+    # Order = measured quality (benchmark/card_models.py, 2026-12-02: same 25 labelled pairs for every
+    # model; F1, then share answered, then speed). Cloudflare llama-3.3-70b and Groq qwen3.8-27b 0.93;
+    # gpt-oss-20b/120b, Gemini 2.5-flash / 3.5-flash-lite 0.89; Cohere 0.86; OpenRouter nemotron-ultra 0.85
+    # (12 s). Kept low, not removed (they are fallbacks): gemini-3.1-flash-lite (12/25 answered),
+    # NIM nemotron-lightning (17/25, 18 s), gemini-3.8-flash (overloaded all day, unmeasured), NIM
+    # nemotron-super-vl (answers without JSON), OpenRouter nemotron-lightning:free (daily cap). The score
+    # is for judging; generation-heavy steps may rank differently. Re-run the card after model changes.
     DEFAULT_CHAIN = [
-        "openrouter/meta-llama/llama-3.3-70b-instruct",
+        "groq/qwen/qwen3.8-27b",
+        "cloudflare/@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "gemini/gemini-3.5-flash-lite",
         "groq/openai/gpt-oss-120b",
         "gemini/gemini-2.5-flash",
-        "mistral/mistral-small-latest",
         "groq/openai/gpt-oss-20b",
+        "cohere_chat/command-a-03-2025",
+        "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "gemini/gemini-3.1-flash-lite",
+        "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b",
+        "gemini/gemini-3.8-flash",
+        "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "openrouter/nvidia/nemotron-3.5-lightning:free",
     ]
 
     def __init__(self, model: str = "") -> None:
@@ -437,12 +455,18 @@ class LitellmProvider(BaseProvider):
             return local_llm_model() is not None
         if provider == "gemini":
             return bool(os.getenv("GEMINI_API_KEY", "").strip() or os.getenv("GOOGLE_API_KEY", "").strip())
+        if provider == "cloudflare" and not os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip():
+            return False
         env_map = {
             "groq": "GROQ_API_KEY",
             "openrouter": "OPENROUTER_API_KEY",
             "gemini": "GEMINI_API_KEY",
             "mistral": "MISTRAL_API_KEY",
             "openai": "OPENAI_API_KEY",
+            "nvidia_nim": "NVIDIA_NIM_API_KEY",
+            "cloudflare": "CLOUDFLARE_API_KEY",
+            "cohere_chat": "COHERE_API_KEY",
+            "cohere": "COHERE_API_KEY",
         }
         return bool(os.getenv(env_map.get(provider, ""), "").strip())
 

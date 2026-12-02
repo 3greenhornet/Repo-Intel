@@ -2,6 +2,21 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.9.3] — Free-tier LLM chain - 2026-12-02
+
+- **FIX-LLM-01: the first model was a paid one.** `LLM_MODEL` and the default chain started with
+  `openrouter/meta-llama/llama-3.3-70b-instruct`, a paid model, which failed on credits. The chain now
+  holds only free models, every one probed live with a JSON task: Groq qwen3.8-27b / gpt-oss-120b /
+  gpt-oss-20b, Gemini 3.8-flash / 3.1-flash-lite / 3.5-flash-lite / 2.5-flash (quotas are per model),
+  OpenRouter nemotron-3-ultra / nemotron-3.5-lightning `:free`, Mistral. NVIDIA NIM, Cloudflare Workers
+  AI and Cohere switch on when `NVIDIA_NIM_API_KEY`, `CLOUDFLARE_API_KEY` + `CLOUDFLARE_ACCOUNT_ID`,
+  `COHERE_API_KEY` are set (`.env.example`). ICE uses the same pool in a different order.
+- **Order by measured quality.** ICE's per-model card (`ICE-improved/ice/benchmark/card_models.py`,
+  25 labelled pairs per model) put Groq qwen3.8-27b and Cloudflare llama-3.3-70b first (F1 0.93), then
+  gpt-oss / Gemini (0.89), Cohere (0.86), OpenRouter nemotron-ultra (0.85). Models that failed most
+  calls (NIM nemotron-super-vl without JSON, OpenRouter lightning over its daily cap, Gemini
+  3.8-flash overloaded) stay at the end as fallbacks. Mistral removed: the key has no API plan.
+
 ## [1.9.2] — Fewer tokens per agent question - 2026-12-02
 
 Users pay in usage limits, not seconds, so these changes trade nothing for speed and cut tokens.
