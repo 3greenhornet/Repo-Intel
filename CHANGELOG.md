@@ -2,6 +2,11 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.9.4] — Repo-qualified symbol IDs & UX parity analyzers (`ce916da`) - 2026-12-03
+
+- **FIX-GRAPH-01:** Repo-qualified symbol IDs in `SQLiteGraphStore` so cross-repo symbol references resolve cleanly without collisions.
+- **UX / Parity analyzers:** Added `route_ui_parity` (backend routes vs UI callers), `dead_dom_and_stale_selector` (JS IDs vs HTML), and `list_crud_symmetry` (CRUD + reload persistence); fixed JS `sql-string-concat` false positives on `data-*-delete` attributes.
+
 ## [1.9.3] — Free-tier LLM chain - 2026-12-02
 
 - **FIX-LLM-01: the first model was a paid one.** `LLM_MODEL` and the default chain started with
