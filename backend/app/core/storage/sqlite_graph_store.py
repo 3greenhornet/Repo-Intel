@@ -108,35 +108,61 @@ class SQLiteGraphStore:
                 (source_id, target_id, edge_type.upper()),
             )
 
+    @staticmethod
+    def _q_node(repo_id: str, node_id: str) -> str:
+        """Repo-qualify symbol/module node IDs while leaving already-scoped IDs untouched."""
+        if node_id.startswith(("repo:", "file:", "finding:", "sym:")):
+            return node_id
+        return f"sym:{repo_id}:{node_id}"
+
     def remove_file_graph(self, repo_id: str, file_paths: list[str]) -> None:
-        """Delete all nodes and edges associated with specific files in a repo."""
+        """Delete all nodes and edges associated with specific files in THIS repo only."""
         if not file_paths:
             return
         with self.conn:
-            placeholders = ",".join("?" for _ in file_paths)
             file_node_ids = [f"file:{repo_id}:{p}" for p in file_paths]
             file_id_placeholders = ",".join("?" for _ in file_node_ids)
+            repo_file_prefix = f"file:{repo_id}:"
 
-            # 1. Get IDs of nodes to delete (to clean up attached edges)
-            cursor = self.conn.execute(
-                f"SELECT id FROM nodes WHERE file_path IN ({placeholders}) OR id IN ({file_id_placeholders})",
-                [*file_paths, *file_node_ids],
+            # 1. Collect target nodes owned by these file nodes (symbols/findings), keeping any
+            # legacy un-qualified symbol still referenced via CONTAINS by another repository.
+            cur = self.conn.execute(
+                f"SELECT DISTINCT target_id FROM edges "
+                f"WHERE source_id IN ({file_id_placeholders}) "
+                f"AND edge_type IN ('CONTAINS', 'HAS_FINDING')",
+                file_node_ids,
             )
-            node_ids = [r[0] for r in cursor.fetchall()]
+            owned_targets = [r[0] for r in cur.fetchall()]
+            doomed_targets: list[str] = []
+            for tid in owned_targets:
+                if tid.startswith((f"sym:{repo_id}:", f"finding:{repo_id}:")):
+                    doomed_targets.append(tid)
+                else:
+                    other = self.conn.execute(
+                        "SELECT 1 FROM edges WHERE edge_type = 'CONTAINS' AND target_id = ? "
+                        "AND source_id LIKE 'file:%' AND substr(source_id, 1, ?) != ? LIMIT 1",
+                        (tid, len(repo_file_prefix), repo_file_prefix),
+                    ).fetchone()
+                    if not other:
+                        doomed_targets.append(tid)
 
-            # 2. Delete nodes for these files
-            self.conn.execute(
-                f"DELETE FROM nodes WHERE file_path IN ({placeholders}) OR id IN ({file_id_placeholders})",
-                [*file_paths, *file_node_ids],
-            )
+            node_ids = file_node_ids + doomed_targets
 
-            # 3. Delete edges where source or target is one of the deleted nodes
-            if node_ids:
-                id_placeholders = ",".join("?" for _ in node_ids)
+            # 2. Delete edges touching those nodes, then delete the nodes themselves.
+            for i in range(0, len(node_ids), 400):
+                batch = node_ids[i : i + 400]
+                ph = ",".join("?" for _ in batch)
                 self.conn.execute(
-                    f"DELETE FROM edges WHERE source_id IN ({id_placeholders}) OR target_id IN ({id_placeholders})",
-                    [*node_ids, *node_ids],
+                    f"DELETE FROM edges WHERE source_id IN ({ph}) OR target_id IN ({ph})",
+                    batch + batch,
                 )
+                self.conn.execute(f"DELETE FROM nodes WHERE id IN ({ph})", batch)
+
+            # Drop CONTAINS/HAS_FINDING edges from this repo's deleted/changed files to any shared legacy symbol.
+            self.conn.execute(
+                f"DELETE FROM edges WHERE source_id IN ({file_id_placeholders})",
+                file_node_ids,
+            )
 
     def insert_partial_graph(self, repo_id: str, touched_files: list, code_intelligence: Any, findings: list) -> None:
         """Insert nodes and edges for only the touched files during incremental updates."""
@@ -156,8 +182,9 @@ class SQLiteGraphStore:
         for sym in getattr(code_intelligence, "symbols", []):
             if sym.file_path not in touched_paths:
                 continue
+            q_sym_id = self._q_node(repo_id, sym.id)
             node_rows.append((
-                sym.id,
+                q_sym_id,
                 sym.name,
                 sym.type.capitalize(),
                 sym.file_path,
@@ -165,11 +192,15 @@ class SQLiteGraphStore:
                 "",
             ))
             file_id = f"file:{repo_id}:{sym.file_path}"
-            edge_rows.append((file_id, sym.id, "CONTAINS"))
+            edge_rows.append((file_id, q_sym_id, "CONTAINS"))
 
         # 3. Add Relation edges (CALLS, IMPORTS)
         for edge in getattr(code_intelligence, "edges", []):
-            edge_rows.append((edge.source, edge.target, edge.type.upper()))
+            edge_rows.append((
+                self._q_node(repo_id, edge.source),
+                self._q_node(repo_id, edge.target),
+                edge.type.upper(),
+            ))
 
         # 4. Add Findings
         for f in findings:
@@ -270,7 +301,7 @@ class SQLiteGraphStore:
         findings: list[Finding],
     ) -> dict[str, Any]:
         """Atomically populate nodes and edges for a repository."""
-        self.clear_repo(snapshot.repo_id)
+        self.purge_repo(snapshot.repo_id)
 
         node_rows = []
         edge_rows = []
@@ -300,19 +331,24 @@ class SQLiteGraphStore:
 
         # Symbol Nodes
         for sym in code_intelligence.symbols:
+            q_sym_id = self._q_node(snapshot.repo_id, sym.id)
             node_rows.append((
-                sym.id,
+                q_sym_id,
                 sym.name,
                 sym.type.capitalize(),
                 sym.file_path,
                 sym.signature or "",
                 "",
             ))
-            edge_rows.append((f"file:{snapshot.repo_id}:{sym.file_path}", sym.id, "CONTAINS"))
+            edge_rows.append((f"file:{snapshot.repo_id}:{sym.file_path}", q_sym_id, "CONTAINS"))
 
         # Relation Edges
         for edge in code_intelligence.edges:
-            edge_rows.append((edge.source, edge.target, edge.type.upper()))
+            edge_rows.append((
+                self._q_node(snapshot.repo_id, edge.source),
+                self._q_node(snapshot.repo_id, edge.target),
+                edge.type.upper(),
+            ))
 
         # Findings
         for f in findings:
@@ -459,6 +495,7 @@ class SQLiteGraphStore:
         """
         prefix = f"file:{repo_id}:"
         fprefix = f"finding:{repo_id}:"
+        sprefix = f"sym:{repo_id}:"
         cur = self.conn.cursor()
         cur.execute(
             "SELECT DISTINCT target_id FROM edges WHERE edge_type = 'CONTAINS' "
@@ -474,8 +511,8 @@ class SQLiteGraphStore:
         doomed_symbols = sorted(symbols - shared)
         with self.conn:
             cur.execute(
-                "SELECT id FROM nodes WHERE id = ? OR substr(id, 1, ?) = ? OR substr(id, 1, ?) = ?",
-                (f"repo:{repo_id}", len(prefix), prefix, len(fprefix), fprefix))
+                "SELECT id FROM nodes WHERE id = ? OR substr(id, 1, ?) = ? OR substr(id, 1, ?) = ? OR substr(id, 1, ?) = ?",
+                (f"repo:{repo_id}", len(prefix), prefix, len(fprefix), fprefix, len(sprefix), sprefix))
             own = [r[0] for r in cur.fetchall()] + doomed_symbols
             for i in range(0, len(own), 400):
                 batch = own[i:i + 400]

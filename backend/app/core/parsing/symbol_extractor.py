@@ -186,31 +186,46 @@ class SymbolExtractor:
         all_symbols = [s for lst in symbols_by_file.values() for s in lst]
         all_refs = [r for lst in refs_by_file.values() for r in lst]
 
-        # name → symbol resolution table (cross-file)
-        by_name: dict[str, Symbol] = {}
+        # name -> symbol resolution tables (same-file > imported module > unique global)
+        by_name_all: dict[str, list[Symbol]] = {}
+        by_file_name: dict[tuple[str, str], Symbol] = {}
         by_module: dict[str, list[Symbol]] = {}
         for s in all_symbols:
-            by_name.setdefault(s.name, s)
+            by_name_all.setdefault(s.name, []).append(s)
+            by_file_name.setdefault((s.file_path, s.name), s)
             module = s.file_path.rsplit("/", 1)[-1].rsplit(".", 1)[0]
             by_module.setdefault(module, []).append(s)
 
+        imported_files_by_file: dict[str, set[str]] = {}
         edges: list[Edge] = []
         for ref in all_refs:
-            target: Symbol | None = None
-            if ref.type == "imports":
-                module_name = ref.target_name.split(".")[0].removesuffix(".py")
-                candidates = by_module.get(module_name, [])
-                if candidates:
-                    # module-level edge: file → file
-                    src_module = ref.source_symbol
-                    for c in candidates:
-                        edges.append(Edge(
-                            source=src_module if src_module.endswith("<module>") else f"{ref.id}::site",
-                            target=c.id, type="imports",
-                        ))
+            if ref.type != "imports":
                 continue
+            module_name = ref.target_name.split(".")[0].removesuffix(".py")
+            candidates = by_module.get(module_name, [])
+            if candidates:
+                src_file = ref.location.file_path
+                imported_files_by_file.setdefault(src_file, set()).update(c.file_path for c in candidates)
+                src_module = ref.source_symbol
+                for c in candidates:
+                    edges.append(Edge(
+                        source=src_module if src_module.endswith("<module>") else f"{ref.id}::site",
+                        target=c.id, type="imports",
+                    ))
 
-            target = by_name.get(ref.target_name)
+        for ref in all_refs:
+            if ref.type == "imports":
+                continue
+            target: Symbol | None = by_file_name.get((ref.location.file_path, ref.target_name))
+            if target is None:
+                cands = by_name_all.get(ref.target_name, [])
+                if len(cands) == 1:
+                    target = cands[0]
+                elif len(cands) > 1:
+                    imp_files = imported_files_by_file.get(ref.location.file_path, set())
+                    imp_hits = [c for c in cands if c.file_path in imp_files]
+                    if len(imp_hits) == 1:
+                        target = imp_hits[0]
             if target is not None and target.id != ref.source_symbol:
                 ref.target_symbol = target.id
                 edges.append(Edge(source=ref.source_symbol, target=target.id, type=ref.type,
