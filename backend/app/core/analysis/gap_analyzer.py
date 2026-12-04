@@ -31,8 +31,9 @@ IO_CALLS = {
 }
 
 _STUB_PATTERNS = re.compile(
-    r"\b(NotImplementedError|TODO|FIXME|coming soon|not yet implemented|placeholder)\b",
-    re.I,
+    r"(?:#.*\b(?:TODO|FIXME|coming soon|not yet implemented|placeholder)\b"
+    r"|\b(?:TODO|FIXME)\s*[:(]"
+    r"|['\"](?:coming soon|not yet implemented|placeholder)['\"])"
 )
 
 
