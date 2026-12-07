@@ -95,11 +95,24 @@ def run_ruff(repo_path: Path | str, files: list[FileRecord] | None = None, timeo
         return []
     keep = _indexed(files)
     out: list[Finding] = []
+    trusted_sql: dict[str, set[int]] = {}
     for r in json.loads(proc.stdout):
         rel = _rel(r.get("filename", ""), root)
         if keep is not None and rel not in keep:
             continue
         code = r.get("code") or "ruff"
+        if code == "S608":
+            # FIX-050: same check as RepoIntel's own SQL rule — an f-string that
+            # interpolates only constant identifiers or `$n` indices is not
+            # injectable, so it is not reported.
+            if rel not in trusted_sql:
+                from app.core.analysis.builtin_analyzer import trusted_sql_lines
+                try:
+                    trusted_sql[rel] = trusted_sql_lines((root / rel).read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    trusted_sql[rel] = set()
+            if (r.get("location") or {}).get("row") in trusted_sql[rel]:
+                continue
         sev = "critical" if code in _RUFF_CRITICAL else ("major" if _RUFF_MAJOR.match(code) else "minor")
         if code in _RUFF_WEAK:
             sev = "minor"

@@ -41,7 +41,7 @@ const state = {
   token: store.get("ri.token", ""),
   cache: new Map(),      // path -> {t, data}
   ask: { mode: "answer", last: null, running: false },
-  findings: { sev: "", type: "", tool: "", q: "", sort: "severity", dir: -1, page: 0, showDismissed: false },
+  findings: { sev: "", type: "", tool: "", q: "", sort: "severity", dir: -1, page: 0, showDismissed: false, scope: "focus" },
 };
 const SEV_ORDER = { blocker: 5, critical: 4, major: 3, minor: 2, info: 1 };
 const SEV_LABEL = { blocker: "Blocker", critical: "Critical", major: "Major", minor: "Minor", info: "Info" };
@@ -335,11 +335,28 @@ window.addEventListener("hashchange", render);
 async function getFindings() {
   const d = await cached(`/api/v1/findings/${encodeURIComponent(state.repoId)}?dedupe=true&limit=5000`);
   const all = d.findings || [];
-  const open = all.filter((f) => !isDismissed(f)).length;
+  const open = all.filter((f) => !isDismissed(f) && inScope(f, "focus")).length;
   $("#nav-findings").textContent = open ? fmt(open) : "";
   return all;
 }
 const isDismissed = (f) => !!(f.triage && f.triage.status && f.triage.status !== "open");
+// FIX-050: "focus" = worth a look (review tier, not in a legacy folder); rows from
+// an older server without `tier` count as focus.
+const SCOPES = {
+  focus: { label: "Worth a look", tip: "Possible bugs, security problems and unfinished code, outside legacy folders" },
+  maintain: { label: "Maintenance", tip: "Very complex functions, modules with no tests, errors that are silently ignored. Worth planning, not urgent" },
+  legacy: { label: "Legacy folders", tip: "Everything except cleanup, in folders marked low priority for this repository" },
+  cleanup: { label: "Cleanup", tip: "Missing docstrings, file or network calls without error handling, and minor style or size issues. Fine to leave for later" },
+  all: { label: "Everything", tip: "Every finding, nothing grouped" },
+};
+function inScope(f, scope) {
+  const tier = f.tier || "review", low = !!f.low_priority;
+  if (scope === "focus") return f.focus !== undefined ? !!f.focus : tier === "review" && !low;
+  if (scope === "maintain") return tier === "maintain" && !low;
+  if (scope === "legacy") return tier !== "cleanup" && low;
+  if (scope === "cleanup") return tier === "cleanup";
+  return true;
+}
 const TRIAGE_LABEL = { dismissed: "Dismissed", accepted_risk: "Risk accepted" };
 function invalidateFindingViews() {
   for (const k of [...state.cache.keys()]) {
@@ -435,9 +452,19 @@ route("overview", async (view) => {
   const ing = st.ingestion || {}, par = st.parsing || {}, hist = st.history || {};
   const cats = ing.by_category || {};
   const q = detail.queries || {};
-  const bySev = health.by_severity || {};
-  const crit = (bySev.critical || 0) + (bySev.blocker || 0);
-  const byType = Object.entries(health.by_type || {}).map(([k, v]) => ({ label: typeLabel(k), value: v, key: k }))
+  // FIX-050: the first screen counts only findings worth a look; cleanup and
+  // legacy folders stay one click away on the Findings page.
+  const focusRows = findings.filter((f) => !isDismissed(f) && inScope(f, "focus"));
+  const bySev = {}, typeCount = {};
+  for (const f of focusRows) {
+    bySev[f.severity || "info"] = (bySev[f.severity || "info"] || 0) + 1;
+    typeCount[f.finding_type || "unknown"] = (typeCount[f.finding_type || "unknown"] || 0) + 1;
+  }
+  const allSev = health.by_severity || {};
+  const crit = (allSev.critical || 0) + (allSev.blocker || 0);
+  const tiers = health.by_tier || {};
+  const setAside = (tiers.cleanup || 0) + (tiers.maintain || 0) + (tiers.low_priority || 0);
+  const byType = Object.entries(typeCount).map(([k, v]) => ({ label: typeLabel(k), value: v, key: k }))
     .sort((a, b) => b.value - a.value);
   const phases = ["ingestion", "parsing", "analysis", "quality_prediction", "history"]
     .filter((p) => st[p] && st[p].seconds != null).map((p) => ({ label: p.replace("_", " "), value: st[p].seconds }));
@@ -452,14 +479,14 @@ route("overview", async (view) => {
       </div>
     </div>
     <div class="grid cols-4">
-      ${stat("Health", `<span>${esc(health.grade)}</span>`, `${fmt(health.health_score, 0)} of 100${health.lines_of_code ? ` · ${fmt(health.total_findings / Math.max(1, health.lines_of_code / 1000), 1)} findings per 1,000 lines` : ""}`)}
-      ${stat("Fix first", fmt(crit), crit ? `<a href="#/findings" data-crit>critical or blocking ${crit === 1 ? "problem" : "problems"}</a>, of ${fmt(health.total_findings)} findings` : bySev.major ? `nothing critical; start with the ${fmt(bySev.major)} major ones` : `nothing critical or major; the rest is cleanup`)}
+      ${stat("Health", `<span>${esc(health.grade)}</span>`, `${fmt(health.health_score, 0)} of 100${health.lines_of_code ? ` · ${fmt(focusRows.length / Math.max(1, health.lines_of_code / 1000), 1)} worth a look per 1,000 lines` : ""}`)}
+      ${stat("Fix first", fmt(crit), `${crit ? `<a href="#/findings" data-crit>critical or blocking ${crit === 1 ? "problem" : "problems"}</a>, of ${fmt(focusRows.length)} worth a look` : bySev.major ? `nothing critical; ${fmt(focusRows.length)} worth a look, ${fmt(bySev.major)} of them major` : `nothing critical or major; the rest is cleanup`}${setAside ? `<div class="subtle" style="font-size:12px;margin-top:4px">${fmt(setAside)} more set aside as <a href="#/findings" data-scope="maintain">maintenance</a>, <a href="#/findings" data-scope="legacy">legacy</a> or <a href="#/findings" data-scope="cleanup">cleanup</a></div>` : ""}`)}
       ${stat("Files", fmt(ing.files), Object.entries(cats).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${fmt(v)} ${esc(k === "code" ? "with code" : k)}`).join(", ") || "—")}
       ${stat("Functions & classes", fmt(par.symbols), `${fmt(par.symbols_by_type?.function)} functions and ${fmt(par.symbols_by_type?.class)} classes, joined by ${fmt(par.edges_by_type?.calls)} calls`)}
     </div>
     <div class="grid split" style="margin-top:16px">
       <div>
-        ${card("How serious the findings are", severityStack(bySev), { sub: "each problem counted once, even when several tools report it" })}
+        ${card("How serious the findings are", severityStack(bySev), { sub: "findings worth a look, each counted once even when several tools report it" })}
         ${card("What kind of problems", bars(byType, { onClickAttr: (i) => `data-goto-type="${esc(i.key)}"` }), { sub: "click a bar to see them" })}
         ${card("Fix these first", recs.recommendations?.length ? `<ul class="list">${recs.recommendations.map((r) => `
             <li class="clickable" data-rec="${esc(r.finding_id)}" style="cursor:pointer">
@@ -522,8 +549,9 @@ route("overview", async (view) => {
     } catch (err) { toast(err.message, true); b.disabled = false; b.textContent = "Run now"; }
   });
   view.onclick = (e) => {
-    if (e.target.closest("[data-crit]")) { e.preventDefault(); state.findings.sev = "critical"; state.findings.page = 0; location.hash = "#/findings"; return; }
-    const t = e.target.closest("[data-goto-type]"); if (t) { state.findings.type = t.dataset.gotoType; state.findings.page = 0; location.hash = "#/findings"; return; }
+    if (e.target.closest("[data-crit]")) { e.preventDefault(); Object.assign(state.findings, { sev: "critical", scope: "all", page: 0 }); location.hash = "#/findings"; return; }
+    const sc = e.target.closest("[data-scope]"); if (sc) { e.preventDefault(); Object.assign(state.findings, { scope: sc.dataset.scope, page: 0 }); location.hash = "#/findings"; return; }
+    const t = e.target.closest("[data-goto-type]"); if (t) { Object.assign(state.findings, { type: t.dataset.gotoType, scope: "focus", page: 0 }); location.hash = "#/findings"; return; }
     const r = e.target.closest("[data-rec]"); if (r) { const f = findings.find((x) => x.id === r.dataset.rec); if (f) findingDrawer(f); return; }
     const k = e.target.closest("[data-risk]"); if (k) { location.hash = `#/risk?file=${encodeURIComponent(k.dataset.risk)}`; return; }
     const q2 = e.target.closest("[data-requery]"); if (q2) { state.ask.prefill = q2.dataset.requery; location.hash = "#/ask"; }
@@ -713,16 +741,23 @@ route("findings", async (view) => {
   const tools = [...new Set(all.flatMap((f) => (f.reported_by || [{ tool: f.tool }]).map((t) => t.tool)))].sort();
   const types = [...new Set(all.map((f) => f.finding_type))].sort();
   const PAGE = 50;
-  const topSev = ["critical", "blocker", "major"].find((v) => all.some((f) => f.severity === v && !isDismissed(f)));
+  if (!SCOPES[F.scope]) F.scope = "focus";
+  const scopeCount = Object.fromEntries(Object.keys(SCOPES).map((k) => [k, all.filter((f) => !isDismissed(f) && inScope(f, k)).length]));
+  const inView = all.filter((f) => inScope(f, F.scope));
+  const topSev = ["critical", "blocker", "major"].find((v) => inView.some((f) => f.severity === v && !isDismissed(f)));
   view.innerHTML = `
     <div class="page-head"><div><h1>Findings</h1>
       ${(() => {
-        const open = all.filter((f) => !isDismissed(f)), crit = open.filter((f) => ["critical", "blocker"].includes(f.severity)).length;
+        const open = inView.filter((f) => !isDismissed(f)), crit = open.filter((f) => ["critical", "blocker"].includes(f.severity)).length;
         const major = open.filter((f) => f.severity === "major").length;
-        return `<p class="answer-line">${crit ? `Start with the ${fmt(crit)} critical or blocking ${crit === 1 ? "problem" : "problems"}` : "Nothing critical"}${major ? `, then ${fmt(major)} major` : ""}; the other ${fmt(open.length - crit - major)} are minor or informational.</p>`;
+        const head = F.scope === "focus" ? `${fmt(open.length)} worth a look. ` : "";
+        return `<p class="answer-line">${head}${crit ? `Start with the ${fmt(crit)} critical or blocking ${crit === 1 ? "problem" : "problems"}` : "Nothing critical"}${major ? `, then ${fmt(major)} major` : ""}; the other ${fmt(open.length - crit - major)} are minor or informational.</p>`;
       })()}
       <div class="desc">Problems found by reading the code (it is never run). Each is counted once even when several analyzers report it${all.some(isDismissed) ? `; ${fmt(all.filter(isDismissed).length)} you already triaged are hidden` : ""}. Click one to see the code, why it matters and how to fix it.</div></div>
       <div class="actions">${!F.sev && !F.q && !F.type && !F.tool && topSev ? `<button class="btn primary" id="f-critfirst" data-sev="${topSev}">Show only ${topSev} problems</button>` : ""}<button class="btn" id="f-export">Export CSV</button></div></div>
+    <div class="toolbar" role="tablist" aria-label="Which findings">
+      ${Object.entries(SCOPES).map(([k, v]) => `<button class="btn sm${F.scope === k ? " primary" : ""}" role="tab" aria-selected="${F.scope === k}" data-fscope="${k}" data-tip="${esc(v.tip)}">${esc(v.label)} <span class="subtle">${fmt(scopeCount[k])}</span></button>`).join("")}
+    </div>
     <div class="toolbar">
       <input type="search" class="grow" id="f-q" placeholder="Filter by message, rule or path" value="${esc(F.q)}" aria-label="Filter findings">
       <select id="f-sev" aria-label="Severity"><option value="">All severities</option>${["blocker", "critical", "major", "minor", "info"].map((s) => `<option value="${s}"${F.sev === s ? " selected" : ""}>${SEV_LABEL[s]}</option>`).join("")}</select>
@@ -740,7 +775,7 @@ route("findings", async (view) => {
     </section>`;
   const filtered = () => {
     const q = F.q.toLowerCase();
-    return all.filter((f) => (F.showDismissed || !isDismissed(f)) && (!F.sev || f.severity === F.sev) && (!F.type || f.finding_type === F.type)
+    return all.filter((f) => inScope(f, F.scope) && (F.showDismissed || !isDismissed(f)) && (!F.sev || f.severity === F.sev) && (!F.type || f.finding_type === F.type)
       && (!F.tool || (f.reported_by || [{ tool: f.tool }]).some((t) => t.tool === F.tool))
       && (!q || `${f.message} ${f.rule_id} ${f.file_path}`.toLowerCase().includes(q)))
       .sort((a, b) => {
@@ -776,7 +811,8 @@ route("findings", async (view) => {
   $("#f-tool").onchange = (e) => { F.tool = e.target.value; F.page = 0; paint(); };
   $("#f-dis").onchange = (e) => { F.showDismissed = e.target.checked; F.page = 0; paint(); };
   $("#f-critfirst") && ($("#f-critfirst").onclick = () => { F.sev = $("#f-critfirst").dataset.sev; F.page = 0; render(); });
-  $("#f-clear").onclick = () => { Object.assign(F, { sev: "", type: "", tool: "", q: "", page: 0, showDismissed: false }); render(); };
+  $("#f-clear").onclick = () => { Object.assign(F, { sev: "", type: "", tool: "", q: "", page: 0, showDismissed: false, scope: "focus" }); render(); };
+  $$("[data-fscope]").forEach((b) => b.onclick = () => { F.scope = b.dataset.fscope; F.page = 0; render(); });
   $("#f-prev").onclick = () => { F.page--; paint(); };
   $("#f-next").onclick = () => { F.page++; paint(); };
   $$("th[data-sort]").forEach((th) => th.onclick = () => { F.dir = F.sort === th.dataset.sort ? -F.dir : (th.dataset.sort === "severity" ? -1 : 1); F.sort = th.dataset.sort; paint(); });

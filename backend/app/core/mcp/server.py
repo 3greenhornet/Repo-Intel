@@ -407,22 +407,21 @@ def handle_tool(name: str, arguments: dict) -> dict:
         }, default=str)}]}
 
     if name == "get_health_score":
-        findings = phase1.db.get_findings(repo_id, limit=10000)
-        by_sev: dict[str, int] = {}
-        for f in findings:
-            s = f.get("severity") or "info"
-            by_sev[s] = by_sev.get(s, 0) + 1
-        penalty = (
-            by_sev.get("blocker", 0) * 10
-            + by_sev.get("critical", 0) * 5
-            + by_sev.get("major", 0) * 1
-            + by_sev.get("minor", 0) * 0.1
-        )
-        score = max(0, round(100 - penalty, 1))
-        grade = "A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60 else "D"
+        # FIX-050: same scoring as the REST endpoint (cleanup findings cost
+        # nothing, low-priority paths weigh a quarter).
+        from app.core.analysis.finding_tiers import annotate, health
+
+        try:
+            row = phase1.db.conn.execute("SELECT config FROM repositories WHERE id = ?", (repo_id,)).fetchone()
+            cfg = json.loads(row[0]) if row and row[0] else {}
+        except Exception:
+            cfg = {}
+        rows = annotate(phase1.db.get_findings(repo_id, limit=10000), (cfg or {}).get("low_priority_paths") or [])
+        loc = phase1.db.code_loc(repo_id) if hasattr(phase1.db, "code_loc") else 0
+        h = health(rows, loc)
         return {"content": [{"type": "text", "text": json.dumps({
-            "repo_id": repo_id, "health_score": score, "grade": grade,
-            "by_severity": by_sev, "total_findings": len(findings),
+            "repo_id": repo_id, **{k: h[k] for k in ("health_score", "grade", "by_severity", "by_tier",
+                                                    "total_findings", "focus_findings")},
         }, default=str)}]}
 
     if name == "ice_get_goals":

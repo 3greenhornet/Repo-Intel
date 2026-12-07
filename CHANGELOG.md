@@ -2,6 +2,53 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.12.1] — Findings you can act on - 2026-12-07
+
+- **FIX-050: a short list first, the rest one click away.** Indexing ICE-improved gave 4,000+
+  findings, almost all cleanup, plus false SQL-injection alarms. Nothing is deleted; findings are
+  labelled and grouped (`app/core/analysis/finding_tiers.py`):
+  - `tier`: **review** (bugs, vulnerabilities, unfinished code, anything critical/blocking),
+    **maintain** (major complexity, untested modules, `try/except: pass` (S110/S112), `random`
+    (S311), debt markers), **cleanup** (`gap:missing-docstring`, `gap:unguarded-io`, every minor
+    smell). `low_priority`: file matches the repo's stored `low_priority_paths`. `focus` = review
+    and not low priority.
+  - `GET /api/v1/findings/{id}` adds `tier`, `low_priority`, `focus` to each row and a `tiers`
+    count; `view=focus|maintain|cleanup` narrows it (default `all`, unchanged).
+  - Health score (REST and MCP `get_health_score`, now one implementation): cleanup costs 0,
+    maintain 0.5, anything in low-priority paths ×0.25; new `by_tier` and `focus_findings`.
+  - Recommendations rank the focus set first.
+  - Dashboard: Findings opens on **Worth a look**, with tabs Maintenance / Legacy folders /
+    Cleanup / Everything and their counts; the nav badge and Home tiles count the focus set and
+    say how many are set aside.
+- **SQL rule no longer flags constant SQL.** `repointel:security/sql-string-concat` ignores
+  f-strings / concatenation / `.format` whose interpolated parts are all trusted: literals,
+  `len(...)` (`$n` placeholder indices), CONSTANT names, and locals built only from those (column
+  lists, `col = $n` clauses joined with a literal, tuple-unpacked `conds, params = [...], []`).
+  Parameters, loop targets and helper return values stay untrusted. The same check now drops
+  ruff **S608** hits on those lines (`trusted_sql_lines`). Regression tests use the four ICE
+  patterns (`evidence.py:342`, `action.py:696`, `case.py:314`, `routes/replay.py:49`).
+- **Stored patterns:** `GET/PUT /api/v1/repos/{id}/patterns` (include, exclude,
+  `low_priority_paths`; fields left out are kept). A leading `/` anchors an exclude at the repo
+  root (`/scripts/**` no longer also hits `ice/scripts/`). A plain re-index (no patterns given)
+  now keeps the stored patterns instead of wiping them.
+- **ICE-improved, measured** (deduplicated open findings; before = index of 2026-12-03, after =
+  full re-index of `c04387a` with gap analysis, excludes `*repomix*`, `/scripts/**`,
+  `ice/verification/**`, low priority `ice/engine/**`, `ice/psyche/**`, `ice/models/**`):
+
+  | | before | after |
+  |---|---|---|
+  | open findings (all) | 4,150 | 4,818 (the merge added ~3 KLOC: docstring/unguarded-I/O counts rose) |
+  | shown first ("worth a look") | 4,150 | **85** (82 major, 0 critical) |
+  | maintenance / legacy / cleanup | — | 315 / 108 / 4,310 |
+  | sql-string-concat | 42 | 16 (13 in `repointel_client.py`, SQL fragments from a helper) |
+  | ruff S608 | 37 | 12 |
+  | sandbox `scripts/` + `ice/verification/` | 199 + 31 | 0 + 0 |
+  | health | 81.9 (B) | 95.6 (A); old formula on the new data: 83.7 |
+
+  What a person looks at now: 33 blocking calls in async code (ruff ASYNC230/240), the 16 dynamic
+  SQL calls that take fragments from a helper, 4 `raise` without `from`, 7 unfinished stubs/markers,
+  2 SSRF-shaped requests, 2 weak hashes, one "no authentication at all" API note.
+
 ## [1.12.0] — Learn as you go - 2026-12-07
 
 - **FIX-UI-LEARN: explain anything at your level.** "Explain this" on findings, Discovery ideas,

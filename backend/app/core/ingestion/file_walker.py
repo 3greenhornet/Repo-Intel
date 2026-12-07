@@ -197,8 +197,14 @@ def _iter_files(root: Path):
 
 def _is_excluded(rel: str, patterns: list[str]) -> bool:
     """fnmatch, plus any-depth matching for directory-style patterns
-    ("node_modules/**" also matches "web/node_modules/x.js")."""
+    ("node_modules/**" also matches "web/node_modules/x.js"). FIX-050: a
+    leading "/" anchors the pattern at the repository root ("/scripts/**"
+    matches "scripts/x.py" but not "ice/scripts/x.py")."""
     for pat in patterns:
+        if pat.startswith("/"):
+            if fnmatch(rel, pat[1:]):
+                return True
+            continue
         if fnmatch(rel, pat):
             return True
         if not pat.startswith(("*", "/")) and fnmatch(rel, "*/" + pat):

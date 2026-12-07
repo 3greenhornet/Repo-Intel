@@ -66,6 +66,144 @@ def _dynamic_sql_kind(node) -> str | None:
     return kind if (_SQL_START.search(text) or _SQL_ANY.search(text)) else None
 
 
+_CONST_NAME = re.compile(r"^_*[A-Z][A-Z0-9_]*$")
+_LIST_ADDERS = {"append", "extend", "insert"}
+
+
+def _own_nodes(scope) -> list:
+    """FIX-050 — nodes of `scope` without the bodies of nested functions, so a module-level pass does not see every function's locals."""
+    import ast as _ast
+
+    out, stack = [], [scope]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        for c in _ast.iter_child_nodes(n):
+            if isinstance(c, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.Lambda)):
+                continue  # its body is another scope
+            stack.append(c)
+    return out
+
+
+class _TrustScope:
+    """FIX-050 — which local names only ever hold trusted SQL text.
+
+    A name is trusted when every way it is bound in the scope is one of:
+    `x = <trusted>`, `x: T = <trusted>`, `x += <trusted>` or
+    `x.append/extend/insert(<trusted>)`. Any other binding (parameter,
+    loop/with/comprehension target, tuple unpacking, walrus) makes it
+    untrusted. Module-level bindings are consulted for names the function
+    never binds."""
+
+    def __init__(self, scope, module_scope=None):
+        import ast as _ast
+
+        self.values: dict[str, list] = {}
+        self.untrusted: set[str] = set()
+        self.parent = module_scope
+        if isinstance(scope, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            a = scope.args
+            for arg in a.posonlyargs + a.args + a.kwonlyargs + [a.vararg, a.kwarg]:
+                if arg is not None:
+                    self.untrusted.add(arg.arg)
+        recognised: set[int] = set()
+        nodes = _own_nodes(scope)
+        for n in nodes:
+            if isinstance(n, _ast.Assign):
+                if len(n.targets) == 1 and isinstance(n.targets[0], _ast.Name):
+                    self.values.setdefault(n.targets[0].id, []).append(n.value)
+                    recognised.add(id(n.targets[0]))
+                elif (len(n.targets) == 1 and isinstance(n.targets[0], _ast.Tuple)
+                      and isinstance(n.value, _ast.Tuple)
+                      and len(n.targets[0].elts) == len(n.value.elts)):
+                    # `a, b = [...], []` pairs up element by element
+                    for t, v in zip(n.targets[0].elts, n.value.elts):
+                        if isinstance(t, _ast.Name):
+                            self.values.setdefault(t.id, []).append(v)
+                            recognised.add(id(t))
+            elif isinstance(n, (_ast.AnnAssign, _ast.AugAssign)) and isinstance(n.target, _ast.Name):
+                if n.value is not None and (isinstance(n, _ast.AnnAssign) or isinstance(n.op, _ast.Add)):
+                    self.values.setdefault(n.target.id, []).append(n.value)
+                    recognised.add(id(n.target))
+            elif (isinstance(n, _ast.Call) and isinstance(n.func, _ast.Attribute)
+                  and n.func.attr in _LIST_ADDERS and isinstance(n.func.value, _ast.Name)):
+                vals = n.args[1:] if n.func.attr == "insert" else n.args
+                for v in vals:
+                    # extend(iterable): trust the iterable's elements via the iterable itself
+                    self.values.setdefault(n.func.value.id, []).append(v)
+        for n in nodes:
+            if isinstance(n, _ast.Name) and isinstance(n.ctx, _ast.Store) and id(n) not in recognised:
+                self.untrusted.add(n.id)
+
+    def name_trusted(self, name: str, seen: set) -> bool:
+        if name in seen:
+            return True  # a cycle adds nothing new; other bindings decide
+        if name in self.untrusted:
+            return False
+        vals = self.values.get(name)
+        if vals is None:
+            if self.parent is not None:
+                return self.parent.name_trusted(name, seen)
+            return bool(_CONST_NAME.match(name))  # imported CONSTANT by convention
+        seen = seen | {name}
+        return all(_trusted_sql_part(v, self, seen) for v in vals)
+
+
+def _trusted_sql_part(node, scope: "_TrustScope", seen: set | None = None) -> bool:
+    """FIX-050 — True when `node` can only produce SQL text written by the
+    program itself: literals, numbers, `len(...)` (for `$n` placeholder
+    indices), CONSTANT names, and locals built only from those (column
+    lists, `col = $n` clauses joined with a literal separator)."""
+    import ast as _ast
+
+    seen = seen or set()
+    if isinstance(node, _ast.Constant):
+        return isinstance(node.value, (str, int, float, bool)) or node.value is None
+    if isinstance(node, _ast.JoinedStr):
+        return all(_trusted_sql_part(v, scope, seen) for v in node.values)
+    if isinstance(node, _ast.FormattedValue):
+        return _trusted_sql_part(node.value, scope, seen)
+    if isinstance(node, _ast.Name):
+        return scope.name_trusted(node.id, seen)
+    if isinstance(node, _ast.IfExp):
+        return _trusted_sql_part(node.body, scope, seen) and _trusted_sql_part(node.orelse, scope, seen)
+    if isinstance(node, _ast.BinOp) and isinstance(node.op, (_ast.Add, _ast.Mod)):
+        return _trusted_sql_part(node.left, scope, seen) and _trusted_sql_part(node.right, scope, seen)
+    if isinstance(node, (_ast.List, _ast.Tuple)):
+        return all(_trusted_sql_part(e, scope, seen) for e in node.elts)
+    if isinstance(node, _ast.Call):
+        f = node.func
+        if isinstance(f, _ast.Name) and f.id == "len":
+            return True  # an int: the `$n` placeholder index
+        if isinstance(f, _ast.Attribute) and f.attr in ("join", "format"):
+            return (_trusted_sql_part(f.value, scope, seen)
+                    and all(_trusted_sql_part(a, scope, seen) for a in node.args)
+                    and all(_trusted_sql_part(k.value, scope, seen) for k in node.keywords))
+    return False
+
+
+def trusted_sql_lines(source: str) -> set[int]:
+    """FIX-050 — first lines of SQL-building expressions that interpolate
+    only trusted parts (see `_trusted_sql_part`). Used to drop ruff S608 hits
+    on the same patterns."""
+    import ast as _ast
+
+    try:
+        tree = _ast.parse(source)
+    except SyntaxError:
+        return set()
+    module_trust = _TrustScope(tree)
+    scopes = [n for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))] + [tree]
+    out: set[int] = set()
+    for scope in scopes:
+        trust = module_trust if scope is tree else _TrustScope(scope, module_trust)
+        for n in _own_nodes(scope):
+            if isinstance(n, (_ast.JoinedStr, _ast.BinOp, _ast.Call)) and _dynamic_sql_kind(n) \
+                    and _trusted_sql_part(n, trust):
+                out.add(n.lineno)
+    return out
+
+
 def python_sql_injection_findings(file, source: str, tool: str) -> list:
     """FIX-UI-16 — AST rule (cf. Bandit B608): SQL text built with f-strings,
     %-formatting, concatenation or .format() and passed to a DB call
@@ -82,9 +220,11 @@ def python_sql_injection_findings(file, source: str, tool: str) -> list:
     out = []
     scopes = [n for n in _ast.walk(tree) if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))] + [tree]
     seen: set = set()
+    module_trust = _TrustScope(tree)
     for scope in scopes:
+        trust = module_trust if scope is tree else _TrustScope(scope, module_trust)
         dynamic_vars: dict = {}
-        body_nodes = list(_ast.walk(scope))
+        body_nodes = _own_nodes(scope)
         for n in body_nodes:
             if isinstance(n, _ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], _ast.Name):
                 kind = _dynamic_sql_kind(n.value)
@@ -101,6 +241,8 @@ def python_sql_injection_findings(file, source: str, tool: str) -> list:
             kind = _dynamic_sql_kind(arg) or (dynamic_vars.get(arg.id) if isinstance(arg, _ast.Name) else None)
             if not kind or (n.lineno, fname) in seen:
                 continue
+            if _trusted_sql_part(arg, trust):
+                continue  # FIX-050: only constant identifiers / $n indices interpolated
             seen.add((n.lineno, fname))
             out.append(Finding(
                 tool=tool, rule_id="repointel:security/sql-string-concat",

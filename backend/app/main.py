@@ -20,6 +20,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import hmac
+import json
 import os
 import threading
 import time
@@ -603,23 +604,87 @@ def _dedupe_findings(rows: list[dict]) -> list[dict]:
     return [groups[k] for k in order]
 
 
+def _repo_config(phase1, repo_id: str) -> dict:
+    """Stored per-repository settings (patterns, FIX-050 low_priority_paths)."""
+    try:
+        row = phase1.db.conn.execute("SELECT config FROM repositories WHERE id = ?", (repo_id,)).fetchone()
+        cfg = json.loads(row[0]) if row and row[0] else {}
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _annotate_tiers(phase1, repo_id: str, rows: list[dict]) -> list[dict]:
+    from app.core.analysis.finding_tiers import annotate
+
+    return annotate(rows, _repo_config(phase1, repo_id).get("low_priority_paths") or [])
+
+
 @app.get("/api/v1/findings/{repo_id}")
 def findings(repo_id: str, severity: str | None = None,
              finding_type: str | None = None, limit: int = 200, dedupe: bool = False,
-             include_dismissed: bool = True):
+             include_dismissed: bool = True, view: str = "all"):
     """§10.3.2 GET /api/v1/findings/{repo_id}.
 
     dedupe=true merges cross-tool duplicates (see _dedupe_findings). Every row
     carries `fingerprint` and `triage` (null, or {status, reason}); pass
-    include_dismissed=false to hide dismissed / accepted-risk findings."""
+    include_dismissed=false to hide dismissed / accepted-risk findings.
+
+    FIX-050: every row also carries `tier` (review / maintain / cleanup),
+    `low_priority` and `focus`. view=focus|maintain|cleanup narrows the list;
+    the default view=all returns everything, as before."""
     phase1, _ = get_pipelines()
     rows = phase1.db.get_findings(repo_id, severity=severity,
                                   finding_type=finding_type, limit=max(1, min(limit, 5000)))
     rows = [_normalize_finding(r) for r in rows]
     if dedupe:
         rows = _dedupe_findings(rows)
-    rows = _apply_triage(phase1, repo_id, rows, include_dismissed)
-    return {"findings": rows, "total": len(rows)}
+    rows = _annotate_tiers(phase1, repo_id, _apply_triage(phase1, repo_id, rows, include_dismissed))
+    counts = {"focus": sum(1 for r in rows if r["focus"]),
+              "maintain": sum(1 for r in rows if r["tier"] == "maintain" and not r["low_priority"]),
+              "low_priority": sum(1 for r in rows if r["low_priority"] and r["tier"] != "cleanup"),
+              "cleanup": sum(1 for r in rows if r["tier"] == "cleanup")}
+    if view == "focus":
+        rows = [r for r in rows if r["focus"]]
+    elif view in ("maintain", "cleanup"):
+        rows = [r for r in rows if r["tier"] == view and (view == "cleanup" or not r["low_priority"])]
+    return {"findings": rows, "total": len(rows), "tiers": counts}
+
+
+class RepoPatternsRequest(BaseModel):
+    include_patterns: list[str] | None = Field(None, max_length=200)
+    exclude_patterns: list[str] | None = Field(None, max_length=200)
+    low_priority_paths: list[str] | None = Field(None, max_length=200)
+
+
+@app.get("/api/v1/repos/{repo_id}/patterns")
+def get_repo_patterns(repo_id: str):
+    """FIX-050: the repository's stored include/exclude patterns (applied on
+    every re-index, incremental update and self-audit) and low_priority_paths
+    (findings there rank last and weigh a quarter in the health score)."""
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    cfg = _repo_config(phase1, repo_id)
+    return {"repo_id": repo_id, **{k: list(cfg.get(k) or []) for k in
+                                   ("include_patterns", "exclude_patterns", "low_priority_paths")}}
+
+
+@app.put("/api/v1/repos/{repo_id}/patterns")
+def set_repo_patterns(repo_id: str, req: RepoPatternsRequest, user: dict = Depends(require_auth)):
+    """FIX-050: update stored patterns; fields left out keep their value. New
+    excludes take effect on the next re-index or incremental update."""
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    cfg = _repo_config(phase1, repo_id)
+    for k in ("include_patterns", "exclude_patterns", "low_priority_paths"):
+        v = getattr(req, k)
+        if v is not None:
+            cfg[k] = [p.strip() for p in v if p and p.strip() and len(p) <= 300]
+    phase1.db.conn.execute("UPDATE repositories SET config = ? WHERE id = ?", (json.dumps(cfg), repo_id))
+    phase1.db.conn.commit()
+    return get_repo_patterns(repo_id)
 
 
 class TriageRequest(BaseModel):
@@ -650,8 +715,11 @@ def recommendations(repo_id: str, limit: int = 10):
     phase1.restore_knowledge(repo_id)
     # FIX-UI-05: rank ALL (deduplicated) findings by priority, then cut to
     # `limit`; previously only the first `limit` rows in DB order were ranked.
-    rows = _apply_triage(phase1, repo_id, _dedupe_findings(
-        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=5000)]), include_dismissed=False)
+    rows = _annotate_tiers(phase1, repo_id, _apply_triage(phase1, repo_id, _dedupe_findings(
+        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=5000)]), include_dismissed=False))
+    # FIX-050: recommend from the focus set; fall back to the rest when it is empty.
+    rows = ([r for r in rows if r["focus"]] or [r for r in rows if r["tier"] == "maintain" and not r["low_priority"]]
+            or [r for r in rows if r["tier"] != "cleanup"] or rows)
     if not rows:
         return {"recommendations": []}
 
@@ -882,40 +950,15 @@ async def get_health_score(repo_id: str):
     repo = phase1.db.get_repository(repo_id)
     if repo is None:
         raise HTTPException(status_code=404, detail="Repository not found")
-    findings = _apply_triage(phase1, repo_id, _dedupe_findings(
-        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=10000)]), include_dismissed=False)
-    by_sev: dict[str, int] = {}
-    by_type: dict[str, int] = {}
-    for f in findings:
-        sev = f.get("severity") or "info"
-        ft = f.get("finding_type") or "unknown"
-        by_sev[sev] = by_sev.get(sev, 0) + 1
-        by_type[ft] = by_type.get(ft, 0) + 1
+    findings = _annotate_tiers(phase1, repo_id, _apply_triage(phase1, repo_id, _dedupe_findings(
+        [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=10000)]), include_dismissed=False))
+    from app.core.analysis.finding_tiers import health
 
-    penalty = (
-        by_sev.get("blocker", 0) * 10
-        + by_sev.get("critical", 0) * 5
-        + by_sev.get("major", 0) * 1
-        + by_sev.get("minor", 0) * 0.1
-    )
-    # FIX-UI-17: penalty per 1,000 lines of code, so a large codebase is not
-    # graded F merely for being large (repos under 1 KLOC score as before).
+    # FIX-UI-17: penalty per 1,000 lines of code. FIX-050: cleanup findings
+    # (docstrings, unguarded I/O, minor smells) cost nothing; review findings
+    # in the repo's low-priority (legacy) paths count a quarter.
     loc = phase1.db.code_loc(repo_id) if hasattr(phase1.db, "code_loc") else 0
-    kloc = max(1.0, loc / 1000.0)
-    density = penalty / kloc
-    score = max(0, round(100 - density, 1))
-    return {
-        "repo_id": repo_id,
-        "health_score": score,
-        "penalty": round(penalty, 1),
-        "lines_of_code": loc,
-        "penalty_per_kloc": round(density, 2),
-        "grade": ("A" if score >= 90 else "B" if score >= 75 else "C" if score >= 60
-                  else "D" if score >= 40 else "F"),
-        "by_severity": by_sev,
-        "by_type": by_type,
-        "total_findings": len(findings),
-    }
+    return {"repo_id": repo_id, **health(findings, loc)}
 
 
 @app.get("/api/v1/search/{repo_id}")

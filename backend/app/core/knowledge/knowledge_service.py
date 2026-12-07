@@ -86,6 +86,17 @@ class Phase1Pipeline:
         report: dict = {"repo_url": repo_url, "branch": branch, "phases": {}}
         snapshot = None
 
+        if include_patterns is None and exclude_patterns is None:
+            # FIX-050: a plain re-index keeps the repository's stored patterns
+            # instead of silently wiping them.
+            try:
+                from app.core.ingestion.github_client import resolve_repo_id
+
+                stored_inc, stored_exc = self._patterns(resolve_repo_id(repo_url))
+                include_patterns, exclude_patterns = stored_inc or None, stored_exc or None
+            except Exception as exc:  # bookkeeping only; build with defaults
+                logger.debug(f"stored patterns unavailable for {repo_url}: {exc}")
+
         try:
             # ---- STEP 1: ingestion ------------------------------------------------
             t0 = time.monotonic()

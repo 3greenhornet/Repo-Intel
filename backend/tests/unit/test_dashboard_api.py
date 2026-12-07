@@ -195,3 +195,72 @@ def test_background_ingest_job_lifecycle(monkeypatch):
     assert j["status"] == "succeeded" and j["repo_id"] == "repo-xyz"
     assert any(x["job_id"] == jid for x in c.get("/api/v1/jobs").json()["jobs"])
     assert c.get("/api/v1/jobs/nope").status_code == 404
+
+
+def test_sql_rule_ignores_constant_identifiers_and_placeholder_indices():
+    """FIX-050 — the four ICE patterns measured on 2026-12-07 (evidence.py:342,
+    action.py:696, case.py:314, routes/replay.py:49) interpolate only fixed column
+    lists or `$n` indices; values go as parameters. Tainted variants still fire."""
+    from types import SimpleNamespace
+
+    from app.core.analysis.builtin_analyzer import python_sql_injection_findings
+
+    src = (
+        "_SOURCE_COLUMNS = 'source_id, case_id, source_type'\n"
+        "async def evidence(conn, source_id):\n"                                   # 2
+        "    await conn.fetchrow(f'SELECT {_SOURCE_COLUMNS} FROM sources WHERE source_id = $1', source_id)\n"
+        "async def action(conn, action_id, risk, cost):\n"                         # 4
+        "    updates = []\n"
+        "    params = []\n"
+        "    if risk is not None:\n"
+        "        params.append(risk)\n"
+        "        updates.append(f'risk = ${len(params)}')\n"
+        "    if cost is not None:\n"
+        "        params.append(cost)\n"
+        "        updates.append(f'cost_estimate = ${len(params)}')\n"
+        "    params.append(action_id)\n"
+        "    await conn.execute(f\"UPDATE actions SET {', '.join(updates)} WHERE action_id = ${len(params)}\", *params)\n"
+        "async def cases(conn, status, limit):\n"                                  # 15
+        "    clauses: list[str] = []\n"
+        "    params: list = []\n"
+        "    if status is not None:\n"
+        "        params.append(status)\n"
+        "        clauses.append(f'status = ${len(params)}')\n"
+        "    where = f\"WHERE {' AND '.join(clauses)}\" if clauses else ''\n"
+        "    params.append(limit)\n"
+        "    rows = await conn.fetch(f'SELECT * FROM cases {where} ORDER BY updated_at DESC LIMIT ${len(params)}', *params)\n"
+        "async def events(conn, case_id, after_seq):\n"                            # 24
+        "    cols = 'event_id, case_id, event_type, event_seq'\n"
+        "    rows = await conn.fetch(f'SELECT {cols} FROM case_events WHERE case_id = $1 AND event_seq > $2 '\n"
+        "                            'ORDER BY event_seq ASC LIMIT $3', case_id, after_seq, 100)\n"
+        "async def tainted(conn, col, name, rows):\n"                              # 28
+        "    clauses = []\n"
+        "    clauses.append(f'{col} = $1')\n"
+        "    await conn.fetch(f\"SELECT * FROM t WHERE {' AND '.join(clauses)}\", name)\n"   # 31
+        "    cols = 'a, b'\n"
+        "    for cols in rows:\n"
+        "        pass\n"
+        "    await conn.fetch(f'SELECT {cols} FROM t')\n"                             # 35
+    )
+    out = python_sql_injection_findings(SimpleNamespace(path="x.py"), src, "repointel")
+    assert sorted(f.line_start for f in out) == [31, 35]
+
+
+def test_sql_rule_pairs_tuple_unpacked_condition_lists():
+    """FIX-050 — ICE predictions.py: `conditions, params = ["TRUE"], []`."""
+    from types import SimpleNamespace
+
+    from app.core.analysis.builtin_analyzer import python_sql_injection_findings
+
+    src = (
+        "async def preds(conn, case_id, col):\n"
+        "    conditions, params = ['TRUE'], []\n"
+        "    if case_id:\n"
+        "        params.append(case_id)\n"
+        "        conditions.append(f'case_id = ${len(params)}')\n"
+        "    await conn.fetch(f\"SELECT * FROM p WHERE {' AND '.join(conditions)}\", *params)\n"
+        "    bad, other = [col], []\n"
+        "    await conn.fetch(f\"SELECT * FROM p WHERE {' AND '.join(bad)}\")\n"
+    )
+    out = python_sql_injection_findings(SimpleNamespace(path="x.py"), src, "repointel")
+    assert [f.line_start for f in out] == [8]
