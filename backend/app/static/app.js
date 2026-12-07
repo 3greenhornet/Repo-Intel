@@ -283,29 +283,35 @@ async function loadChrome() {
   } catch (e) {
     $("#foot-health").innerHTML = `<span class="dot critical"></span> API unreachable`;
   }
-  try {
-    const s = await api("/api/v1/ice/status");
-    const pill = $("#ice-pill");
-    pill.innerHTML = `<span class="dot ${s.connected ? "good" : "warning"}"></span>ICE ${s.connected ? "connected" : "offline"}${s.outbox_pending ? ` · ${fmt(s.outbox_pending)} queued` : ""}`;
-    pill.title = s.connected ? `ICE at ${s.base_url}` : `ICE unreachable at ${s.base_url}; writes are queued in the outbox`;
-  } catch { /* ICE status is optional */ }
+  // ICE status lives in ui/status.js (three states, re-checked every 10 s while visible).
 }
 
 // ------------------------------------------------------------------ routing
 const routes = {};
 function route(name, render) { routes[name] = render; }
+// Old links keep working: Architecture became the Map, "ICE link" became Connections.
+const ROUTE_ALIASES = { architecture: "map", ice: "connections" };
+// Pages that make sense before any repository is indexed.
+const NO_REPO_ROUTES = ["repositories", "connections", "activity", "cases", "case", "glossary", "discovery", "goals"];
 function currentRoute() {
   const h = location.hash.replace(/^#\/?/, "");
-  const [name, query] = h.split("?");
+  let [name, query] = h.split("?");
+  name = ROUTE_ALIASES[name] || name;
   return { name: routes[name] ? name : "overview", params: new URLSearchParams(query || "") };
 }
+let renderSeq = 0;
 async function render() {
   const { name, params } = currentRoute();
   $$("#nav a").forEach((a) => a.classList.toggle("active", a.dataset.route === name));
-  const view = $("#view");
+  // Each render gets its own container: a slow page that finishes after the user moved on
+  // writes into a detached element instead of over the page now on screen.
+  const seq = ++renderSeq;
+  const view = document.createElement("div");
+  view.className = "view-page";
+  $("#view").replaceChildren(view);
   closeDrawer();
-  if (!state.repoId && !["repositories", "ice"].includes(name)) {
-    view.innerHTML = `<div class="page-head"><div><h1>Welcome to RepoIntel</h1><div class="desc">Index a repository to get started.</div></div></div>
+  if (!state.repoId && !NO_REPO_ROUTES.includes(name)) {
+    view.innerHTML = typeof firstRunHtml === "function" ? firstRunHtml() : `<div class="page-head"><div><h1>Welcome to RepoIntel</h1><div class="desc">Index a repository to get started.</div></div></div>
       ${card("No repositories yet", `<p class="muted">Add a local path or a GitHub URL on the <a href="#/repositories">Repositories</a> page.</p>`)}`;
     return;
   }
@@ -313,11 +319,14 @@ async function render() {
   try {
     await routes[name](view, params);
   } catch (e) {
+    if (seq !== renderSeq) return;  // stale page: the error belongs to a view that is gone
     view.innerHTML = `<div class="page-head"><h1>Something went wrong</h1></div>${errorBox(e)}`;
   }
+  if (seq !== renderSeq) return;
   const navLink = $(`#nav a[data-route="${name}"]`);
   const label = navLink ? [...navLink.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim() : "";
-  document.title = `${label || "RepoIntel"} · RepoIntel`;
+  document.title = `${label || "RepoIntel"} · RepoIntel with ICE`;
+  if (typeof decorateTerms === "function") decorateTerms(view);
 }
 window.addEventListener("hashchange", render);
 
@@ -836,45 +845,7 @@ route("risk", async (view, params) => {
 });
 
 // ================================================================== Architecture
-route("architecture", async (view, params) => {
-  const a = await cached(`/api/v1/architecture/${encodeURIComponent(state.repoId)}`);
-  const hubs = (a.top_hub_symbols || []).map(([name, n]) => ({ label: name, value: n }));
-  view.innerHTML = `
-    <div class="page-head"><div><h1>Architecture</h1><div class="desc">Code graph for this repository: structure, most-called symbols, and the blast radius of any symbol.</div></div></div>
-    <div class="grid cols-4">
-      ${stat("Code files", fmt(a.code_files))}${stat("Functions", fmt(a.functions))}${stat("Classes", fmt(a.classes))}${stat("Call edges", fmt(a.call_edges))}
-    </div>
-    <div class="grid split" style="margin-top:16px">
-      <div>
-        ${card("Blast radius", `
-          <form class="toolbar" id="imp-form" style="margin-bottom:0">
-            <input type="text" id="imp-sym" class="grow" placeholder="Symbol name, e.g. hash_password" aria-label="Symbol" value="${esc(params.get("symbol") || "")}">
-            <button class="btn primary">Analyze</button>
-          </form>
-          <div id="imp-out" style="margin-top:12px"><div class="subtle">Pick a hub on the right or type a symbol to see everything that calls it, directly or transitively.</div></div>`)}
-      </div>
-      <div>${card("Most-called symbols", hubs.length ? bars(hubs, { onClickAttr: (i) => `data-hub="${esc(i.label)}"` }) : empty("No call edges", "This repository has no resolved calls."), { sub: "incoming calls · click to analyze" })}</div>
-    </div>`;
-  const run = async (sym) => {
-    if (!sym) return;
-    $("#imp-sym").value = sym;
-    $("#imp-out").innerHTML = skeleton(4);
-    try {
-      const d = await api(`/api/v1/impact/${encodeURIComponent(state.repoId)}?symbol=${encodeURIComponent(sym)}`);
-      const items = d.impacted || [];
-      if (!items.length) { $("#imp-out").innerHTML = empty("No callers found", `Nothing in this repository calls <span class="mono">${esc(sym)}</span>, or the symbol name did not match.`); return; }
-      const direct = items.filter((i) => i.impact_type === "DIRECT").length;
-      $("#imp-out").innerHTML = `
-        <div class="legend" style="margin:0 0 8px"><span><i style="background:var(--critical)"></i>Target</span><span><i style="background:var(--serious)"></i>Direct caller (${direct})</span><span><i style="background:var(--series-1)"></i>Transitive (${items.length - direct})</span></div>
-        ${impactGraph(sym, items)}
-        <div class="table-wrap" style="max-height:320px;margin-top:10px"><table><thead><tr><th>Caller</th><th>File</th><th class="num">Depth</th><th class="num">Paths</th></tr></thead>
-        <tbody>${items.map((i) => `<tr><td class="mono">${esc(i.name)}</td><td><span class="loc">${esc(shortPath(i.file_path, 40))}</span></td><td class="num">${esc(i.path_length)}</td><td class="num">${esc(i.num_call_paths)}</td></tr>`).join("")}</tbody></table></div>`;
-    } catch (e) { $("#imp-out").innerHTML = errorBox(e); }
-  };
-  $("#imp-form").onsubmit = (e) => { e.preventDefault(); run($("#imp-sym").value.trim()); };
-  view.onclick = (e) => { const h = e.target.closest("[data-hub]"); if (h) run(h.dataset.hub); };
-  if (params.get("symbol")) run(params.get("symbol"));
-});
+// Architecture is now the Map (ui/map.js); impactGraph below draws its "who depends on this" view.
 /** Radial layout: target in the centre, callers on rings by depth (no library). */
 function impactGraph(target, items) {
   const W = 640, H = 360, cx = W / 2, cy = H / 2;
@@ -1057,58 +1028,7 @@ async function watchJobs() {
 }
 
 // ================================================================== ICE
-route("ice", async (view) => {
-  const [s, ob] = await Promise.all([api("/api/v1/ice/status"), api("/api/v1/ice/outbox").catch(() => null)]);
-  let ctx = null;
-  if (s.connected) ctx = await api("/api/v1/ice/context").catch(() => null);
-  view.innerHTML = `
-    <div class="page-head"><div><h1>ICE link</h1><div class="desc">Connection to the Investigation Continuity Engine, which keeps hypotheses, evidence and decisions across sessions.</div></div></div>
-    <div class="grid cols-3">
-      <div class="card stat"><div class="label">Connection</div><div class="value" style="font-size:18px"><span class="dot ${s.connected ? "good" : "warning"}" style="display:inline-block"></span> ${s.connected ? "Connected" : "Offline"}</div><div class="foot mono">${esc(s.base_url)}</div></div>
-      <div class="card stat"><div class="label">Outbox</div><div class="value">${fmt(ob?.pending ?? s.outbox_pending)}</div><div class="foot">writes waiting for ICE${ob ? ` · max ${fmt(ob.max_items)}` : ""}</div></div>
-      <div class="card stat"><div class="label">Circuit breaker</div><div class="value" style="font-size:18px">${s.breaker_open ? "Open" : "Closed"}</div><div class="foot">${s.breaker_open ? "calls short-circuit until the cooldown ends" : "calls go straight to ICE"}</div></div>
-    </div>
-    <div class="toolbar" style="margin-top:12px"><button class="btn" id="ice-flush"${(ob?.pending ?? s.outbox_pending) ? "" : " disabled"}>Replay outbox now</button></div>
-    ${state.repoId ? `<div id="ice-goals" style="margin-top:4px">${skeleton(3)}</div>` : ""}
-    <div class="grid cols-2" style="margin-top:4px">
-      <div>
-        ${card("Investigation context", ctx && ctx.connected ? `
-          <dl class="kv"><dt>Case</dt><dd class="mono">${esc(ctx.case_id)}</dd></dl>
-          <h3 style="margin:12px 0 6px">Hypotheses (${(ctx.hypotheses || []).length})</h3>
-          ${(ctx.hypotheses || []).slice(0, 8).map((x) => `<div class="notice" style="margin-bottom:6px">${esc(x.statement || x.title || JSON.stringify(x))}</div>`).join("") || `<div class="subtle">None yet.</div>`}
-          <h3 style="margin:12px 0 6px">Open gaps (${(ctx.gaps || []).length})</h3>
-          ${(ctx.gaps || []).slice(0, 8).map((x) => `<div class="notice" style="margin-bottom:6px">${esc(x.needed_evidence || x.description || JSON.stringify(x))}</div>`).join("") || `<div class="subtle">None.</div>`}` :
-          empty(s.connected ? "No RepoIntel case in ICE yet" : "ICE is offline", s.connected ? "Send a finding to ICE from the Findings page to create one." : "Start ICE on port 8001 (scripts\\start-both.ps1). Findings you send meanwhile are queued."))}
-      </div>
-      <div>
-        ${card("Next-step advice", `
-          <form id="adv-form" style="display:grid;gap:8px">
-            <label class="field">Goal<input type="text" id="adv-goal" required placeholder="e.g. Add rate limiting to login"></label>
-            <label class="field">Clarity<select id="adv-clarity"><option value="1">1 — exploratory</option><option value="2" selected>2 — emerging</option><option value="3">3 — partially specified</option><option value="4">4 — defined objective</option></select></label>
-            <div><button class="btn primary">Get advice</button></div>
-          </form><div id="adv-out" style="margin-top:12px"></div>`, { sub: "goal clarity × code maturity" })}
-      </div>
-    </div>`;
-  if (state.repoId) renderGoals(s.connected);
-  $("#ice-flush").onclick = async (e) => {
-    e.target.disabled = true;
-    try { const r = await api("/api/v1/ice/outbox/flush", { method: "POST" }); toast(r.connected ? `Sent ${r.sent}, dropped ${r.dropped}, ${r.remaining} remaining` : "ICE still offline", !r.connected); }
-    catch (err) { toast(err.message, true); }
-    loadChrome(); render();
-  };
-  $("#adv-form").onsubmit = async (e) => {
-    e.preventDefault();
-    $("#adv-out").innerHTML = skeleton(3);
-    try {
-      const r = await api("/api/v1/ice/advise", { method: "POST", body: { statement: $("#adv-goal").value, clarity_level: +$("#adv-clarity").value } });
-      $("#adv-out").innerHTML = `
-        <div class="notice">${esc(r.status_diagnosis || "")}</div>
-        <dl class="kv" style="margin-top:10px"><dt>Code maturity</dt><dd>${esc(r.code_maturity || "—")}</dd><dt>Source</dt><dd>${esc(r.source || "ICE")}</dd>
-        ${(r.candidate_symbols || []).length ? `<dt>Candidates</dt><dd class="mono">${r.candidate_symbols.map(esc).join("<br>")}</dd>` : ""}</dl>
-        <ol style="margin:10px 0 0;padding-left:20px">${(r.recommended_actions || []).map((a) => `<li>${esc(a)}</li>`).join("")}</ol>`;
-    } catch (err) { $("#adv-out").innerHTML = errorBox(err); }
-  };
-});
+// The old "ICE link" page is now ui/status.js (Connections) and ui/ice.js (Goals, Cases).
 
 // ------------------------------------------------------------------ ICE goals & research
 const KINDS = ["goal", "requirement", "quality_objective", "constraint", "risk", "open_question", "milestone", "assumption", "decision"];
@@ -1138,9 +1058,9 @@ async function renderGoals(connected) {
             <div class="subtle" style="font-size:12px">${esc(g.kind.replace(/_/g, " "))}${(g.tags || []).map((t) => ` <span class="tag">${esc(t)}</span>`).join("")}${g.success_criteria ? ` · done when: ${esc(g.success_criteria)}` : ""}${g.target_date ? ` · by ${esc(g.target_date)}` : ""}</div></td>
           <td>${esc(g.clarity_level)} / 4</td>
           <td>${mat(g)}</td>
-          <td style="white-space:nowrap"><button class="btn sm" data-sync="${esc(g.goal_id)}" title="Check this goal against ${esc(repo?.name || "")}'s code graph">Check code</button>
+          <td><div class="row-actions"><button class="btn sm" data-sync="${esc(g.goal_id)}" title="Check this goal against ${esc(repo?.name || "")}'s code graph">Check code</button>
             ${g.status === "satisfied" ? `<span class="badge good"><span class="dot"></span>Done</span>` : `<button class="btn sm" data-gstatus="satisfied" data-goal="${esc(g.goal_id)}" title="Mark this goal as achieved">Done</button>`}
-            <button class="btn sm" data-gstatus="abandoned" data-goal="${esc(g.goal_id)}" title="Archive: hide this goal (ICE keeps its history)">Archive</button></td>
+            <button class="btn sm" data-gstatus="abandoned" data-goal="${esc(g.goal_id)}" title="Archive: hide this goal (ICE keeps its history)">Archive</button></div></td>
         </tr>`).join("")}</tbody></table></div>`
       : empty("No goals yet", "Record what this project should achieve; ICE tracks it across sessions and checks it against the code."),
       { flush: !!goals.length, sub: data.case_id ? `ICE case <span class="mono">${esc(data.case_id)}</span>` : "" })}
@@ -1362,14 +1282,21 @@ document.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName);
   if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.key === "/") { e.preventDefault(); location.hash = "#/ask"; setTimeout(() => $("#q")?.focus(), 50); }
+  if (e.key === "g") { state.goKey = Date.now(); return; }
+  if (state.goKey && Date.now() - state.goKey < 900) {
+    const to = { h: "overview", m: "map", f: "findings", g: "goals", c: "cases", a: "activity", s: "connections" }[e.key];
+    state.goKey = 0;
+    if (to) { location.hash = "#/" + to; return; }
+  }
   if (e.key === "r") $("#refresh-btn").click();
 });
 
-(async function boot() {
+// Boot after every page script (ui/*.js) has registered its routes.
+document.addEventListener("DOMContentLoaded", async function boot() {
   $("#view").innerHTML = `<div class="notice"><span class="spinner"></span> Connecting to RepoIntel — the first load after a restart can take a little while.</div>${skeleton(6)}`;
   try { await loadRepos(); } catch (e) { $("#view").innerHTML = errorBox(e); return; }
   loadChrome();
   setInterval(loadChrome, 30000);
   if (!location.hash) location.hash = "#/overview";
   else render();
-})();
+});

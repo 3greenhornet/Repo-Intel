@@ -628,6 +628,9 @@ async def set_finding_triage(repo_id: str, req: TriageRequest, user: dict = Depe
     return await asyncio.to_thread(phase1.db.set_triage, repo_id, req.fingerprint, req.status, req.reason)
 
 
+_IMPACT_CACHE: dict[tuple, dict[str, list]] = {}
+
+
 @app.get("/api/v1/findings/{repo_id}/recommendations")
 def recommendations(repo_id: str, limit: int = 10):
     """§11.2 explainable recommendations for top findings."""
@@ -644,7 +647,17 @@ def recommendations(repo_id: str, limit: int = 10):
 
     graph = phase1.graph_store
     recs = []
-    impact_cache: dict[str, list] = {}
+    # FIX-UI-PRIO: impact per symbol depends only on the index, not on triage, so it is cached per
+    # index version; the repo scope is built once instead of once per symbol. Before: ~14 min for
+    # ICE-improved (4.5k findings, 1.6k symbols), which also starved every other request.
+    record = phase1.db.get_repository(repo_id) or {}
+    stamp = (repo_id, str(record.get("last_indexed_at") or ""), str(record.get("last_indexed_commit") or ""))
+    impact_cache = _IMPACT_CACHE.get(stamp)
+    if impact_cache is None:
+        for k in [k for k in _IMPACT_CACHE if k[0] == repo_id]:
+            _IMPACT_CACHE.pop(k, None)
+        impact_cache = _IMPACT_CACHE[stamp] = {}
+    scope = graph._repo_symbol_ids(repo_id) if hasattr(graph, "_repo_symbol_ids") else None
     for r in rows:
         finding = Finding(
             id=r["id"], tool=r["tool"], rule_id=r["rule_id"] or "",
@@ -653,7 +666,8 @@ def recommendations(repo_id: str, limit: int = 10):
             line_start=r["line_start"] or 0, line_end=r["line_end"] or 0)
         symbol_name = extract_symbol(r["message"]) or ""
         if symbol_name and symbol_name not in impact_cache:
-            impact_cache[symbol_name] = graph.get_impact_analysis(repo_id, symbol_name)
+            impact_cache[symbol_name] = (graph.get_impact_analysis(repo_id, symbol_name, scope=scope)
+                                         if scope is not None else graph.get_impact_analysis(repo_id, symbol_name))
         impact = impact_cache.get(symbol_name, []) if symbol_name else []
         impact_list = [i.get("node_id", "") for i in impact][:10] or [r["file_path"]]
         recs.append({
@@ -1094,6 +1108,50 @@ async def get_intent(repo_id: str):
     }
 
 
+@app.get("/api/v1/repos/{repo_id}/freshness")
+def repo_freshness(repo_id: str):
+    """FIX-UI-FRESH: is the index current? Compares the indexed commit with the local checkout's
+    HEAD (read-only git commands, 4 s timeout). Remote-only repositories report 'unknown'."""
+    import re as _re
+    import subprocess as _sp
+    from pathlib import Path
+
+    phase1, _ = get_pipelines()
+    record = phase1.db.get_repository(repo_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    indexed = (record.get("last_indexed_commit") or "").strip()
+    out = {"repo_id": repo_id, "indexed_commit": indexed or None, "last_indexed_at": record.get("last_indexed_at"),
+           "state": "unknown", "head": None, "commits_behind": None, "uncommitted_files": None}
+    base = None
+    for cand in (phase1._repo_paths.get(repo_id), record.get("url")):
+        if cand and Path(cand).is_dir() and (Path(cand) / ".git").exists():
+            base = Path(cand).resolve()
+            break
+    if base is None:
+        out["reason"] = "no local git checkout"
+        return out
+
+    def git(*args: str) -> str | None:
+        try:
+            r = _sp.run(["git", "-C", str(base), *args], capture_output=True, text=True, timeout=4)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, _sp.SubprocessError):
+            return None
+
+    head = git("rev-parse", "HEAD")
+    out["head"] = head
+    status = git("status", "--porcelain", "--untracked-files=no")
+    out["uncommitted_files"] = len(status.splitlines()) if status is not None else None
+    if head and indexed and _re.fullmatch(r"[0-9a-f]{7,40}", indexed):
+        behind = git("rev-list", "--count", f"{indexed}..HEAD")
+        out["commits_behind"] = int(behind) if behind and behind.isdigit() else None
+        out["state"] = ("current" if head.startswith(indexed) or out["commits_behind"] == 0 else "behind")
+        if out["state"] == "current" and out["uncommitted_files"]:
+            out["state"] = "local_changes"
+    return out
+
+
 @app.get("/api/v1/repos/{repo_id}/file")
 def get_file_content(
     repo_id: str,
@@ -1418,6 +1476,52 @@ def architecture(repo_id: str):
     phase1, _ = get_pipelines()
     phase1.restore_knowledge(repo_id)
     return phase1.graph_store.get_architecture_summary(repo_id)
+
+
+@app.get("/api/v1/map/{repo_id}")
+def module_map(repo_id: str, path: str = ""):
+    """FIX-UI-MAP: one level of the repository map (folders, files or a file's symbols) with the
+    calls and imports between them aggregated to that level, plus dependency cycles."""
+    # No restore_knowledge(): the map reads only the persistent SQLite graph, and restoring the
+    # search indexes took ~50 s on a cold server for a repository that was already on disk.
+    phase1, _ = get_pipelines()
+    store = phase1.graph_store
+    if not hasattr(store, "get_module_map"):
+        raise HTTPException(501, "The map needs GRAPH_STORE=sqlite (the default).")
+    if len(path) > 500 or ".." in path.split("/"):
+        raise HTTPException(400, "Invalid path")
+    return store.get_module_map(repo_id, path)
+
+
+# FIX-UI-PROXY: the dashboard reads ICE (and makes a few explicit writes) through RepoIntel, so the
+# browser talks to one origin and the breaker still applies. IceClient allow-lists every path.
+@app.get("/api/v1/ice/x/{ice_path:path}")
+async def ice_proxy_get(ice_path: str, request: Request):
+    from app.core.bridge.ice_client import get_ice_client
+    return await _ice_proxy(get_ice_client(), "GET", ice_path, dict(request.query_params), None)
+
+
+@app.post("/api/v1/ice/x/{ice_path:path}")
+async def ice_proxy_post(ice_path: str, request: Request, user: dict = Depends(require_auth)):
+    from app.core.bridge.ice_client import get_ice_client
+    try:
+        body = await request.json() if (await request.body()) else None
+    except ValueError:
+        raise HTTPException(400, "Body must be JSON")
+    return await _ice_proxy(get_ice_client(), "POST", ice_path, dict(request.query_params), body)
+
+
+async def _ice_proxy(client, method: str, ice_path: str, params: dict, body):
+    path = "/" + ice_path.strip("/")
+    if not client.proxy_allowed(method, path):
+        raise HTTPException(403, f"{method} {path} is not exposed to the dashboard")
+    status, data = await client.aproxy(method, path, params=params, json_body=body)
+    if status is None:
+        return JSONResponse(status_code=503, content={
+            "detail": "ICE is not reachable right now; nothing was sent." if method == "POST"
+            else "ICE is not reachable right now.",
+            "source": "offline_fallback", "breaker_open": client.breaker_open})
+    return JSONResponse(status_code=status, content=data)
 
 
 @app.get("/api/v1/impact/{repo_id}")

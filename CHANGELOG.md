@@ -2,6 +2,38 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.10.0] — Workbench UI: understand first, then investigate - 2026-12-07
+
+Plan: `docs/UI_REDESIGN_PLAN.md` (workspace docs). Dark theme by default, no build step, no CDN.
+
+- **FIX-UI-STATUS: honest ICE status.** `IceClient.get_status()` checks `/api/v1/health` directly
+  (bypassing the breaker, `ICE_STATUS_TIMEOUT` 6 s) and reports `state` working / slow
+  (`ICE_SLOW_MS`, 1500) / busy (timed out) / down (refused), with `latency_ms`, `failure`,
+  `checked_at`. A busy ICE no longer shows as "offline". The header shows shape + word + colour.
+- **FIX-UI-PROXY: dashboard pass-through `/api/v1/ice/x/{path}`.** Allow-listed (regex, refused with
+  403 before any network call), GET open, POST behind `require_auth`, 503 + `offline_fallback` when ICE
+  is unreachable, never queued to the outbox. `test_dashboard_proxy_allow_list_matches_real_ice_routes`
+  checks every allowed path against ICE's OpenAPI. `ICE_PROXY_TIMEOUT` (20 s).
+- **FIX-UI-MAP: the repository draws itself.** `GET /api/v1/map/{repo_id}?path=` (`get_module_map`):
+  folder level aggregates CALLS/IMPORTS between children, skips single-folder chains, marks dependency
+  loops (Tarjan), counts findings; file level lists functions/classes with their callers outside the
+  file (nested symbols of the same file are not "outside"). Layered layout without a library, drawn 1:1
+  at the canvas width; click = details, double-click/Enter = open, "what breaks" drawer.
+- **FIX-UI-FRESH:** `GET /api/v1/repos/{repo_id}/freshness` (read-only git: current / behind /
+  local_changes / unknown).
+- **FIX-UI-PRIO: Priorities no longer hangs.** Recommendations computed the repo scope once per call
+  instead of per finding and cache impact by `(repo, last_indexed_at, commit)`: ~14 min estimated →
+  91 s first call after a restart, 0.5 s after.
+- **FIX-UI-GLOSSARY / HOME / ICE / ACTIVITY:** plain-language glossary (dotted-underline terms
+  everywhere), Home with an answer line, freshness and "since your last visit", ICE Goals / Cases / Case
+  (briefing, ACH grid with a warning when marks are word-overlap guesses, evidence, questions, steps
+  with approve/reject/execute, decisions, timeline) / Discovery, Activity (what the autopilot is doing,
+  why, pause/resume, run one step), Connections (outbox, breaker in plain words, troubleshooting), and a
+  Ctrl+K palette. Fonts: Arvo (OFL) for display and the italic "answer line", Aqua Grotesque for the
+  wordmark; licences in `static/fonts/`.
+- **FIX-UI-RACE:** each render gets its own container, so a slow page that finishes after the user
+  moved on cannot overwrite the page on screen.
+
 ## [1.9.4] — Repo-qualified symbol IDs & UX parity analyzers (`ce916da`) - 2026-12-03
 
 - **FIX-GRAPH-01:** Repo-qualified symbol IDs in `SQLiteGraphStore` so cross-repo symbol references resolve cleanly without collisions.

@@ -426,6 +426,33 @@ def test_every_client_call_exists_in_ice_openapi(fake, tmp_path):
     assert not missing, f"RepoIntel calls ICE routes that do not exist: {missing}"
 
 
+@pytest.mark.skipif(not (ICE_DIR / "app" / "main.py").exists(), reason="ICE checkout not present")
+def test_dashboard_proxy_allow_list_matches_real_ice_routes():
+    """FIX-UI-PROXY: every allow-listed pattern must reach at least one real ICE route."""
+    from app.core.bridge import ice_client as ic
+
+    spec = _ice_openapi()
+    concrete = {m: [re.sub(r"\{[^}]+\}", "x_1", p).removeprefix("/api/v1")
+                    for p, ms in spec.items() if m in ms] for m in ("GET", "POST")}
+    dead = [(m, pat.pattern) for m, pats in (("GET", ic._PROXY_GET), ("POST", ic._PROXY_POST))
+            for pat in pats
+            # alternation groups: every alternative must exist, so test each one separately
+            for alt in _expand(pat.pattern)
+            if not any(re.fullmatch(alt, p) for p in concrete[m])]
+    assert not dead, f"allow-listed paths with no ICE route: {dead}"
+
+
+def _expand(pattern: str) -> list[str]:
+    """Split the first top-level (a|b|c) group into one pattern per alternative, recursively."""
+    m = re.search(r"\(([^()]*\|[^()]*)\)", pattern)
+    if not m:
+        return [pattern]
+    out = []
+    for alt in m.group(1).split("|"):
+        out += _expand(pattern[:m.start()] + alt + pattern[m.end():])
+    return out
+
+
 def test_missing_default_case_lookup_is_cached_for_reads(client, fake):
     for _ in range(20):
         client.sync_get_hypotheses(case_id="case_default")

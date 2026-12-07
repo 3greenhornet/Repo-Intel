@@ -42,6 +42,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
+from app.utils.time import utc_now
+
 logger = logging.getLogger("repointel.bridge.ice")
 
 _ICE_URL = os.environ.get("ICE_URL", "http://localhost:8001")
@@ -63,6 +65,38 @@ _CASE_MISS_TTL = float(os.environ.get("ICE_CASE_MISS_TTL", "30"))
 
 # Placeholder case ids used throughout RepoIntel's tools/routes.
 _CASE_ALIASES = {"", "case_default", "default", None}
+
+# Status check (FIX-UI-STATUS): its own timeout, and above this latency ICE counts as "slow".
+_STATUS_TIMEOUT = float(os.environ.get("ICE_STATUS_TIMEOUT", "6.0"))
+_SLOW_MS = int(os.environ.get("ICE_SLOW_MS", "1500"))
+_PROXY_TIMEOUT = float(os.environ.get("ICE_PROXY_TIMEOUT", "20.0"))
+
+# Dashboard pass-through allow-list (FIX-UI-PROXY). Ids are [A-Za-z0-9_-] only: no dots or
+# slashes, so nothing can climb out of the listed routes. Every pattern must match a real ICE
+# route: tests/unit/test_ice_bridge_contract.py checks them against ICE's OpenAPI.
+_ID = r"[A-Za-z0-9_-]+"
+_PROXY_GET = [re.compile(p) for p in (
+    r"/health", r"/health/ready", r"/autopilot", r"/cases", r"/mechanisms", r"/discovery/fields",
+    rf"/cases/{_ID}",
+    rf"/cases/{_ID}/(summary|evidence|claims|hypotheses|contradictions|gaps|state|suggestions|metrics"
+    r"|actions|decisions|events|timeline|ach|briefing|goals|intent-profile|plan|trace|llm-usage"
+    r"|predictions|calibration|perspectives|research-outline|proposed-edges|goal-edges|threads/debt"
+    r"|consistency|introspection|trajectory|goal-reconciliation|workspace|causal-edges)",
+    rf"/goals/{_ID}", rf"/goals/{_ID}/(maturity|dependencies)",
+    rf"/hypotheses/{_ID}", rf"/hypotheses/{_ID}/(versions|graph)",
+    rf"/evidence/{_ID}", rf"/evidence/{_ID}/(chain|credibility)",
+    rf"/claims/{_ID}", rf"/actions/{_ID}", rf"/contradictions/{_ID}", rf"/gaps/{_ID}",
+    rf"/decisions/{_ID}/attribution",
+)]
+_PROXY_POST = [re.compile(p) for p in (
+    r"/autopilot/(step|pause|resume)",
+    rf"/actions/{_ID}/(approve|reject|execute)",
+    rf"/contradictions/{_ID}/resolve", rf"/gaps/{_ID}/resolve", rf"/predictions/{_ID}/resolve",
+    rf"/proposed-edges/{_ID}/(accept|reject)",
+    rf"/cases/{_ID}/(goals|ask|cycle|agent-note|research-questions)",
+    rf"/goals/{_ID}/(revise|status|maturity/sync|decompose)",
+    rf"/discovery/mechanisms/{_ID}/decision",
+)]
 
 # backend/app/core/bridge/ice_client.py -> parents[4] = repo root
 _REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -447,9 +481,84 @@ class IceClient:
         }
 
     async def get_status(self) -> Dict[str, Any]:
-        """Check if ICE server is reachable and active."""
-        status, body = await self._arequest("GET", "/health")
-        return self._status_payload(status, body)
+        """Check ICE and say *how* it is: working, slow, busy (accepts but does not answer) or down.
+
+        FIX-UI-STATUS: the dashboard said "ICE offline" while ICE was up but saturated (100 % CPU,
+        /health 0.1-10 s, our 8 s timeout tripped the breaker). This check bypasses the breaker so
+        the answer is always fresh, measures latency and tells a read timeout (process alive, busy)
+        from a refused connection (process not running). A success closes the breaker early.
+        """
+        t0 = time.monotonic()
+        status: Optional[int] = None
+        body: Any = None
+        failure: Optional[str] = None
+        try:
+            resp = await self._get_async_client().get(
+                "/api/v1/health", timeout=self._timeout(_STATUS_TIMEOUT))
+            status, body = resp.status_code, self._decode(resp)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            failure = "not_running"
+            self._trip(exc)
+        except httpx.TimeoutException as exc:
+            failure = "not_answering"
+            self._trip(exc)
+        except httpx.TransportError as exc:
+            failure = "transport_error"
+            self._trip(exc)
+        except Exception as exc:  # never raise into the dashboard
+            failure = "error"
+            logger.debug("ICE status check failed: %s", exc)
+        latency_ms = round((time.monotonic() - t0) * 1000)
+        if status == 200:
+            self.reset_breaker()
+            state = "working" if latency_ms <= _SLOW_MS else "slow"
+        elif failure == "not_answering":
+            state = "busy"
+        elif status is not None:
+            state, failure = "error", f"http_{status}"
+        else:
+            state = "down"
+        payload = self._status_payload(status, body)
+        payload.update(state=state, latency_ms=latency_ms, failure=failure,
+                       checked_at=utc_now().isoformat(timespec="seconds"),
+                       slow_threshold_ms=_SLOW_MS, breaker_open=self.breaker_open)
+        return payload
+
+    # ------------------------------------------------------- dashboard pass-through
+    def proxy_allowed(self, method: str, path: str) -> bool:
+        pats = _PROXY_GET if method == "GET" else _PROXY_POST if method == "POST" else ()
+        return any(p.fullmatch(path) for p in pats)
+
+    async def aproxy(self, method: str, path: str, *, params: Optional[dict] = None,
+                     json_body: Any = None, timeout: Optional[float] = None) -> Tuple[Optional[int], Any]:
+        """Forward one allow-listed dashboard call to ICE: (status, body); status None = unreachable.
+
+        Only paths on _PROXY_GET / _PROXY_POST pass; everything else is refused before any network
+        call. Writes that fail in transit are NOT queued: the user is looking at the screen and is
+        told it did not happen (fallback rule 3: never reported as done).
+        """
+        if not self.proxy_allowed(method, path):
+            return 403, {"detail": f"{method} {path} is not exposed to the dashboard"}
+        admitted, probe = self._admit()
+        if not admitted:
+            return None, None
+        try:
+            resp = await self._get_async_client().request(
+                method, f"/api/v1{path}",
+                params={k: v for k, v in (params or {}).items() if v is not None} or None,
+                json=_jsonable(json_body) if json_body is not None else None,
+                timeout=self._timeout(timeout or _PROXY_TIMEOUT),
+            )
+        except httpx.TransportError as exc:
+            self._trip(exc)
+            self._end_probe(probe, False)
+            return None, None
+        except Exception as exc:
+            logger.debug("ICE proxy %s %s failed: %s", method, path, exc)
+            self._end_probe(probe, False)
+            return None, None
+        self._end_probe(probe, True)
+        return resp.status_code, self._decode(resp)
 
     def sync_get_status(self) -> Dict[str, Any]:
         status, body = self._request("GET", "/health")

@@ -50,6 +50,60 @@ CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id, edge_type);
 """
 
 
+def _cycles(node_ids: list[str], edges: list[tuple[str, str]]) -> list[list[str]]:
+    """Groups of nodes that depend on each other in a loop (strongly connected components > 1).
+
+    Iterative Tarjan, so a deep graph cannot hit the recursion limit. Shown on the Map: a folder
+    that imports a folder that imports it back is worth knowing about when learning a codebase.
+    """
+    nodes = set(node_ids)
+    adj: dict[str, list[str]] = {n: [] for n in nodes}
+    for a, b in edges:
+        if a in nodes and b in nodes and a != b:
+            adj[a].append(b)
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    out: list[list[str]] = []
+    counter = 0
+    for root in sorted(nodes):
+        if root in index:
+            continue
+        work = [(root, iter(adj[root]))]
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            v, it = work[-1]
+            nxt = next(it, None)
+            if nxt is not None:
+                if nxt not in index:
+                    index[nxt] = low[nxt] = counter
+                    counter += 1
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(adj[nxt])))
+                elif nxt in on_stack:
+                    low[v] = min(low[v], index[nxt])
+                continue
+            work.pop()
+            if work:
+                low[work[-1][0]] = min(low[work[-1][0]], low[v])
+            if low[v] == index[v]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    out.append(sorted(comp))
+    return sorted(out, key=len, reverse=True)
+
+
 class SQLiteGraphStore:
     """Persistent, zero-infrastructure graph store using SQLite + Recursive CTEs."""
 
@@ -381,6 +435,182 @@ class SQLiteGraphStore:
         }})
         return {"backend": "sqlite_cte", "nodes": len(node_rows), "edges": len(edge_rows)}
 
+    # ------------------------------------------------------------------ module map
+    # FIX-UI-MAP: the dashboard's Map draws the repository without the user typing anything.
+    # Folders / files / symbols at one level, with the CALLS + IMPORTS edges between them
+    # aggregated to that level. Symbol ids are "sym:<repo>:<path>::<name>::<line>", so the file
+    # of either end of an edge is read straight from the id (no join).
+    def get_module_map(self, repo_id: str, path: str = "", max_nodes: int = 60) -> dict:
+        path = path.strip().lstrip("/")
+        sym_prefix, file_prefix = f"sym:{repo_id}:", f"file:{repo_id}:"
+        cur = self.conn.cursor()
+        cur.execute("SELECT file_path FROM nodes WHERE entity_type = 'File' AND substr(id, 1, ?) = ?",
+                    (len(file_prefix), file_prefix))
+        all_files = sorted({r[0] for r in cur.fetchall() if r[0]})
+        if not all_files:
+            return {"repo_id": repo_id, "path": path, "level": "empty", "nodes": [], "edges": [],
+                    "cycles": [], "breadcrumb": []}
+        # A path naming a file shows that file's symbols; anything else is a folder prefix.
+        if path and path in set(all_files):
+            return self._file_symbol_map(repo_id, path, sym_prefix)
+        prefix = path.rstrip("/") + "/" if path else ""
+        auto = []
+        while True:  # descend through folders that hold a single sub-folder and nothing else
+            kids = {f[len(prefix):].split("/", 1)[0] + ("/" if "/" in f[len(prefix):] else "")
+                    for f in all_files if f.startswith(prefix)}
+            if len(kids) == 1 and next(iter(kids)).endswith("/"):
+                prefix += next(iter(kids))
+                auto.append(prefix)
+                continue
+            break
+        files = [f for f in all_files if f.startswith(prefix)]
+        if not files:
+            return {"repo_id": repo_id, "path": path, "level": "missing", "nodes": [], "edges": [],
+                    "cycles": [], "breadcrumb": self._crumbs(prefix)}
+
+        def key_of(fp: str) -> str:
+            if fp.startswith(prefix):
+                rest = fp[len(prefix):]
+                return prefix + (rest.split("/", 1)[0] + "/" if "/" in rest else rest)
+            # Outside the current folder: name the branch where it leaves our path.
+            ours, theirs = prefix.rstrip("/").split("/"), fp.split("/")
+            i = 0
+            while i < min(len(ours), len(theirs) - 1) and ours[i] == theirs[i]:
+                i += 1
+            return "/".join(theirs[: i + 1]) + ("/" if i + 1 < len(theirs) else "")
+
+        nodes: dict[str, dict] = {}
+        for f in files:
+            k = key_of(f)
+            n = nodes.setdefault(k, {"id": k, "name": k[len(prefix):].rstrip("/"),
+                                     "kind": "folder" if k.endswith("/") else "file",
+                                     "files": 0, "symbols": 0, "findings": 0, "critical": 0})
+            n["files"] += 1
+        cur.execute(
+            "SELECT source_id, count(*) FROM edges WHERE edge_type = 'CONTAINS' "
+            "AND substr(source_id, 1, ?) = ? GROUP BY source_id", (len(file_prefix), file_prefix))
+        for fid, cnt in cur.fetchall():
+            fp = fid[len(file_prefix):]
+            if fp.startswith(prefix):
+                nodes[key_of(fp)]["symbols"] += cnt
+        try:
+            cur.execute("SELECT file_path, severity, count(*) FROM findings WHERE repo_id = ? "
+                        "AND (status IS NULL OR status = 'open') GROUP BY file_path, severity", (repo_id,))
+            for fp, sev, cnt in cur.fetchall():
+                if fp and fp.startswith(prefix):
+                    n = nodes[key_of(fp)] if key_of(fp) in nodes else None
+                    if n:
+                        n["findings"] += cnt
+                        if str(sev).lower() in ("critical", "blocker"):
+                            n["critical"] += cnt
+        except sqlite3.Error:
+            pass  # findings live elsewhere (another relational store): the map still works
+        edges: dict[tuple, dict] = {}
+        external: dict[str, dict] = {}
+        cur.execute("SELECT source_id, target_id, edge_type FROM edges WHERE edge_type IN ('CALLS', 'IMPORTS') "
+                    "AND substr(source_id, 1, ?) = ?", (len(sym_prefix), sym_prefix))
+        for s, t, et in cur.fetchall():
+            sf = s[len(sym_prefix):].split("::", 1)[0]
+            tf = t[len(sym_prefix):].split("::", 1)[0] if t.startswith(sym_prefix) else ""
+            if not tf or not (sf.startswith(prefix) or tf.startswith(prefix)):
+                continue
+            a, b = key_of(sf), key_of(tf)
+            if a == b:
+                continue
+            for k in (a, b):
+                if k not in nodes and k not in external:
+                    external[k] = {"id": k, "name": k.rstrip("/"), "kind": "outside", "files": 0,
+                                   "symbols": 0, "findings": 0, "critical": 0}
+            e = edges.setdefault((a, b), {"source": a, "target": b, "calls": 0, "imports": 0})
+            e["calls" if et == "CALLS" else "imports"] += 1
+        # Entries with no parsed code (README, LICENSE, configs, docs folders) are listed beside the
+        # picture rather than drawn as empty boxes; edges never touch them anyway.
+        quiet = sorted((n for n in nodes.values() if n["symbols"] == 0 and n["kind"] != "outside"),
+                       key=lambda n: (n["kind"] != "folder", n["name"].lower()))
+        inner = sorted((n for n in nodes.values() if n["symbols"] > 0), key=lambda n: (-n["symbols"], n["name"]))
+        grouped = None
+        if len(inner) > max_nodes:  # keep the picture readable: fold the smallest into one box
+            keep, rest = inner[: max_nodes - 1], inner[max_nodes - 1:]
+            gid = prefix + "…"
+            grouped = {"id": gid, "name": f"+{len(rest)} smaller", "kind": "group",
+                       "files": sum(n["files"] for n in rest), "symbols": sum(n["symbols"] for n in rest),
+                       "findings": sum(n["findings"] for n in rest), "critical": sum(n["critical"] for n in rest),
+                       "members": [n["id"] for n in rest]}
+            folded = {n["id"] for n in rest}
+            merged: dict[tuple, dict] = {}
+            for (a, b), e in edges.items():
+                a2, b2 = (gid if a in folded else a), (gid if b in folded else b)
+                if a2 == b2:
+                    continue
+                m = merged.setdefault((a2, b2), {"source": a2, "target": b2, "calls": 0, "imports": 0})
+                m["calls"] += e["calls"]
+                m["imports"] += e["imports"]
+            edges, inner = merged, keep + [grouped]
+        ids = {n["id"] for n in inner}
+        outside = sorted((n for k, n in external.items() if any(k in (a, b) for a, b in edges)),
+                         key=lambda n: n["name"])
+        edge_list = [e for e in edges.values() if (e["source"] in ids or e["target"] in ids)]
+        return {"repo_id": repo_id, "path": prefix, "level": "folder", "auto_descended": auto,
+                "nodes": inner, "outside": outside, "edges": edge_list,
+                "other": [{"id": n["id"], "name": n["name"], "kind": n["kind"], "files": n["files"]}
+                          for n in quiet],
+                "cycles": _cycles([n["id"] for n in inner],
+                                  [(e["source"], e["target"]) for e in edge_list]),
+                "breadcrumb": self._crumbs(prefix), "total_files": len(files)}
+
+    def _file_symbol_map(self, repo_id: str, path: str, sym_prefix: str) -> dict:
+        cur = self.conn.cursor()
+        fid = f"file:{repo_id}:{path}"
+        cur.execute(
+            "SELECT n.id, n.qualified_name, n.entity_type FROM edges e JOIN nodes n ON n.id = e.target_id "
+            "WHERE e.edge_type = 'CONTAINS' AND e.source_id = ?", (fid,))
+        nodes = {}
+        for nid, name, et in cur.fetchall():
+            if et not in ("Function", "Class"):
+                continue
+            parts = nid[len(sym_prefix):].split("::")
+            line = int(parts[-1]) if parts and parts[-1].isdigit() else None
+            nodes[nid] = {"id": nid, "name": name, "kind": et.lower(), "line": line,
+                          "callers_outside": 0, "callees_outside": 0}
+        ids = set(nodes)
+        edges, outside = [], {}
+        if ids:
+            q = ",".join("?" * len(ids))
+            cur.execute(f"SELECT source_id, target_id, edge_type FROM edges WHERE edge_type IN ('CALLS','IMPORTS') "
+                        f"AND (source_id IN ({q}) OR target_id IN ({q}))", (*ids, *ids))
+            agg: dict[tuple, dict] = {}
+            for s, t, et in cur.fetchall():
+                if s in ids and t in ids:
+                    if s != t and et == "CALLS":
+                        edges.append({"source": s, "target": t, "calls": 1, "imports": 0})
+                    continue
+                inside, other = (s, t) if s in ids else (t, s)
+                of = other[len(sym_prefix):].split("::", 1)[0] if other.startswith(sym_prefix) else "?"
+                if of == path:
+                    continue  # nested symbol of this same file (not CONTAINS-linked): not "outside"
+                out = outside.setdefault(of, {"id": of, "name": of, "kind": "outside", "file": of})
+                d = "callee" if s in ids else "caller"
+                nodes[inside]["callees_outside" if d == "callee" else "callers_outside"] += 1
+                k = (inside, of, d)
+                agg.setdefault(k, {"source": inside if d == "callee" else of,
+                                   "target": of if d == "callee" else inside, "calls": 0, "imports": 0})
+                agg[k]["calls" if et == "CALLS" else "imports"] += 1
+            edges += list(agg.values())
+        return {"repo_id": repo_id, "path": path, "level": "file",
+                "nodes": sorted(nodes.values(), key=lambda n: n["line"] or 0),
+                "outside": sorted(outside.values(), key=lambda n: n["name"]), "edges": edges,
+                "cycles": [], "breadcrumb": self._crumbs(path)}
+
+    @staticmethod
+    def _crumbs(path: str) -> list[dict]:
+        out, acc = [], ""
+        for seg in [s for s in path.split("/") if s]:
+            acc += seg + "/"
+            out.append({"name": seg, "path": acc})
+        if out and not path.endswith("/"):
+            out[-1]["path"] = out[-1]["path"].rstrip("/")
+        return out
+
     # ------------------------------------------------------------------ repo scoping
     # FIX-UI-01: symbol ids ("path::name::line") are not repo-qualified, so
     # every graph query used to span ALL indexed repositories (a 12-file repo
@@ -396,11 +626,15 @@ class SQLiteGraphStore:
         )
         return {r[0] for r in cur.fetchall()}
 
-    def get_impact_analysis(self, repo_id: str, symbol_name: str, max_depth: int = 5) -> list[dict]:
+    def get_impact_analysis(self, repo_id: str, symbol_name: str, max_depth: int = 5,
+                            scope: set[str] | None = None) -> list[dict]:
+        """``scope``: the repo's symbol ids, when the caller already has them. FIX-UI-PRIO:
+        rebuilding that set per symbol was 94% of the cost of ranking 4.5k findings."""
         rows = self.trace_impact_radius(symbol_name, max_depth=max_depth)
         if not repo_id:
             return rows
-        scope = self._repo_symbol_ids(repo_id)
+        if scope is None:
+            scope = self._repo_symbol_ids(repo_id)
         return [r for r in rows if r.get("node_id") in scope] if scope else rows
 
     def get_architecture_summary(self, repo_id: str) -> dict:
