@@ -78,7 +78,7 @@ async function cached(path, ttl = 30000) {
   const hit = state.cache.get(path);
   if (hit && Date.now() - hit.t < ttl) return hit.data;
   const data = await api(path);
-  state.cache.set(path, { t: Date.now(), data });
+  if (data?.ranking !== "partial") state.cache.set(path, { t: Date.now(), data });  // never keep a half-finished ranking
   return data;
 }
 const repoPath = (suffix = "") => `/api/v1/repos/${encodeURIComponent(state.repoId)}${suffix}`;
@@ -109,7 +109,7 @@ function stat(label, value, foot = "", extra = "") {
 }
 /** Horizontal bars: single series, magnitude -> one hue; values always printed. */
 function bars(items, { max, onClickAttr = null, valueFmt = (v) => fmt(v) } = {}) {
-  if (!items.length) return empty("No data");
+  if (!items.length) return empty("Nothing to show yet");
   const m = max ?? Math.max(...items.map((i) => i.value), 1);
   return `<div class="bars">${items.map((i) => `
     <div class="bar-row"${onClickAttr ? ` ${onClickAttr(i)} style="cursor:pointer"` : ""} data-tip="${esc(i.tip || `${i.label}: ${valueFmt(i.value)}`)}">
@@ -122,7 +122,7 @@ function bars(items, { max, onClickAttr = null, valueFmt = (v) => fmt(v) } = {})
 function severityStack(bySev) {
   const order = ["blocker", "critical", "major", "minor", "info"].filter((s) => bySev[s]);
   const total = order.reduce((a, s) => a + bySev[s], 0);
-  if (!total) return empty("No findings", "Nothing was reported for this repository.");
+  if (!total) return empty("No findings", "The analyzers found nothing to report in this repository.");
   return `<div class="stack" role="img" aria-label="Findings by severity">${order.map((s) =>
     `<span style="width:${(bySev[s] / total) * 100}%;background:${SEV_COLOR[s]}" data-tip="${esc(SEV_LABEL[s])}: ${bySev[s]} (${pct(bySev[s] / total)})"></span>`).join("")}</div>
     <div class="legend">${order.map((s) => `<span><i style="background:${SEV_COLOR[s]}"></i>${esc(SEV_LABEL[s])} <b>${fmt(bySev[s])}</b></span>`).join("")}</div>`;
@@ -311,7 +311,7 @@ async function render() {
   $("#view").replaceChildren(view);
   closeDrawer();
   if (!state.repoId && !NO_REPO_ROUTES.includes(name)) {
-    view.innerHTML = typeof firstRunHtml === "function" ? firstRunHtml() : `<div class="page-head"><div><h1>Welcome to RepoIntel</h1><div class="desc">Index a repository to get started.</div></div></div>
+    view.innerHTML = typeof firstRunHtml === "function" ? firstRunHtml() : `<div class="page-head"><div><h1>Welcome</h1><div class="desc">Add a repository to get started.</div></div></div>
       ${card("No repositories yet", `<p class="muted">Add a local path or a GitHub URL on the <a href="#/repositories">Repositories</a> page.</p>`)}`;
     return;
   }
@@ -323,6 +323,7 @@ async function render() {
     view.innerHTML = `<div class="page-head"><h1>Something went wrong</h1></div>${errorBox(e)}`;
   }
   if (seq !== renderSeq) return;
+  if (typeof afterRender === "function") afterRender(view, name);
   const navLink = $(`#nav a[data-route="${name}"]`);
   const label = navLink ? [...navLink.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim() : "";
   document.title = `${label || "RepoIntel"} · RepoIntel with ICE`;
@@ -345,33 +346,42 @@ function invalidateFindingViews() {
     if (k.includes("/findings/") || k.endsWith("/health-score") || k.includes("/recommendations")) state.cache.delete(k);
   }
 }
+const SEV_MEANS = {
+  blocker: "Fix this before shipping: it can break the product or be exploited.",
+  critical: "Fix this soon: it is a likely security hole or a bug that loses data.",
+  major: "Worth fixing: code like this often causes bugs.",
+  minor: "Cleanup: it makes the code harder to read or change, but works.",
+  info: "A note, not a problem.",
+};
+
 function findingDrawer(f) {
   const loc = `${f.file_path || "?"}:${f.line_start || 0}`;
   const tools = (f.reported_by || [{ tool: f.tool, rule_id: f.rule_id }]);
   openDrawer(f.message || f.rule_id, `${sevBadge(f.severity)} <span class="tag">${esc(typeLabel(f.finding_type))}</span> <span class="mono">${esc(loc)}</span>`, `
+    <p class="answer-line" style="font-size:16px;margin-top:0">${esc(SEV_MEANS[f.severity] || "A note about the code.")}</p>
     <dl class="kv">
       <dt>Rule</dt><dd class="mono">${esc(f.rule_id)}</dd>
       <dt>Reported by</dt><dd>${tools.map((t) => `<span class="tag">${esc(t.tool)}</span> <span class="mono subtle">${esc(t.rule_id)}</span>`).join("<br>")}</dd>
       <dt>Status</dt><dd>${esc(f.status || "open")}</dd>
-      <dt>Confidence</dt><dd>${f.confidence != null ? pct(f.confidence) : "—"}</dd>
+      <dt>How sure</dt><dd>${f.confidence != null ? `${pct(f.confidence)} (how often this rule is right, not a probability for this line)` : "—"}</dd>
       <dt>First seen</dt><dd>${esc(timeAgo(f.created_at))}</dd>
     </dl>
     <div id="fd-code">${skeleton(3)}</div>
     <div class="toolbar">
       <button class="btn primary" id="fd-ask">Ask about this finding</button>
-      <button class="btn" id="fd-ice">Send to ICE investigation</button>
-      <button class="btn" id="fd-lab" title="Let an LLM propose a guarded, reversible fix">Propose a fix</button>
+      <button class="btn" id="fd-ice" title="Adds it to this repository's ICE case as evidence, so ICE can weigh it">Give it to ICE</button>
+      <button class="btn" id="fd-lab" title="The Lab drafts a fix in a sandbox copy; nothing changes until you press Apply">Draft a fix</button>
     </div>
     <section class="card"><div class="card-body" style="padding-top:12px">
-      <h3 style="margin-bottom:8px">Triage</h3>
+      <h3 style="margin-bottom:8px">Not a real problem?</h3>
       ${isDismissed(f) ? `<div class="notice" style="margin-bottom:8px">${esc(TRIAGE_LABEL[f.triage.status] || f.triage.status)}${f.triage.reason ? ` — ${esc(f.triage.reason)}` : ""} · ${esc(timeAgo(f.triage.updated_at))}</div>` : ""}
       <label class="field">Reason (optional)<input type="text" id="fd-reason" maxlength="500" placeholder="e.g. test fixture, not reachable in production"></label>
       <div class="toolbar" style="margin:10px 0 0">
         ${isDismissed(f) ? `<button class="btn" data-triage="open">Reopen</button>` : `
-          <button class="btn" data-triage="dismissed">Dismiss as false positive</button>
-          <button class="btn" data-triage="accepted_risk">Accept risk</button>`}
+          <button class="btn" data-triage="dismissed">It is a false alarm</button>
+          <button class="btn" data-triage="accepted_risk">Real, but we accept it</button>`}
       </div>
-      <div class="subtle" style="font-size:12px;margin-top:6px">Triage survives re-indexing. Dismissed and accepted findings leave the health score and priorities.</div>
+      <div class="subtle" style="font-size:12px;margin-top:6px">Your choice is kept when the repository is re-read, and the finding no longer counts against the grade or in Priorities.</div>
     </div></section>`);
   $$("[data-triage]", $("#drawer-body")).forEach((b) => b.onclick = async () => {
     b.disabled = true;
@@ -399,7 +409,7 @@ function findingDrawer(f) {
     ev.target.disabled = true;
     try {
       const r = await api("/api/v1/ice/ingest-finding", { method: "POST", body: { finding: f, repo_id: currentRepo()?.name || state.repoId } });
-      const msg = { ingested: "Added to ICE as evidence", queued_offline: "ICE is offline — queued in the outbox", rejected: "ICE rejected the finding" }[r.status] || `ICE: ${r.status}`;
+      const msg = { ingested: "Given to ICE: it is now evidence in this repository's case", queued_offline: "ICE is not answering; it will get this as soon as it is back", rejected: "ICE did not accept this finding" }[r.status] || `ICE: ${r.status}`;
       toast(msg, r.status === "rejected");
       loadChrome();
     } catch (e) { toast(e.message, true); }
@@ -441,32 +451,32 @@ route("overview", async (view) => {
       </div>
     </div>
     <div class="grid cols-4">
-      ${stat("Health", `<span>${esc(health.grade)}</span>`, `Score ${fmt(health.health_score, 1)} / 100${health.lines_of_code ? ` · ${fmt(health.penalty_per_kloc, 1)} per 1k lines` : ""}`)}
-      ${stat("Open findings", fmt(health.total_findings), crit ? `<span style="color:var(--critical)">●</span> ${fmt(crit)} critical or blocker` : "No critical findings")}
-      ${stat("Files indexed", fmt(ing.files), Object.entries(cats).map(([k, v]) => `${fmt(v)} ${esc(k)}`).join(" · ") || "—")}
-      ${stat("Symbols", fmt(par.symbols), `${fmt(par.symbols_by_type?.function)} functions · ${fmt(par.symbols_by_type?.class)} classes · ${fmt(par.edges_by_type?.calls)} calls`)}
+      ${stat("Health", `<span>${esc(health.grade)}</span>`, `${fmt(health.health_score, 0)} of 100${health.lines_of_code ? ` · ${fmt(health.total_findings / Math.max(1, health.lines_of_code / 1000), 1)} findings per 1,000 lines` : ""}`)}
+      ${stat("Fix first", fmt(crit), crit ? `<a href="#/findings" data-crit>critical or blocking ${crit === 1 ? "problem" : "problems"}</a>, of ${fmt(health.total_findings)} findings` : bySev.major ? `nothing critical; start with the ${fmt(bySev.major)} major ones` : `nothing critical or major; the rest is cleanup`)}
+      ${stat("Files", fmt(ing.files), Object.entries(cats).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${fmt(v)} ${esc(k === "code" ? "with code" : k)}`).join(", ") || "—")}
+      ${stat("Functions & classes", fmt(par.symbols), `${fmt(par.symbols_by_type?.function)} functions and ${fmt(par.symbols_by_type?.class)} classes, joined by ${fmt(par.edges_by_type?.calls)} calls`)}
     </div>
     <div class="grid split" style="margin-top:16px">
       <div>
-        ${card("Findings by severity", severityStack(bySev), { sub: "deduplicated across tools" })}
-        ${card("Findings by category", bars(byType, { onClickAttr: (i) => `data-goto-type="${esc(i.key)}"` }), { sub: "click a bar to filter" })}
-        ${card("Top priorities", recs.recommendations?.length ? `<ul class="list">${recs.recommendations.map((r) => `
+        ${card("How serious the findings are", severityStack(bySev), { sub: "each problem counted once, even when several tools report it" })}
+        ${card("What kind of problems", bars(byType, { onClickAttr: (i) => `data-goto-type="${esc(i.key)}"` }), { sub: "click a bar to see them" })}
+        ${card("Fix these first", recs.recommendations?.length ? `<ul class="list">${recs.recommendations.map((r) => `
             <li class="clickable" data-rec="${esc(r.finding_id)}" style="cursor:pointer">
               ${sevBadge(r.severity)}
               <div class="grow"><div class="title">${esc(r.message)}</div>
               <div class="meta mono">${esc(r.file)}:${esc(String(r.lines).split("-")[0])} · ${esc(r.rule)}</div></div>
               <span class="subtle" data-tip="Priority = severity × impact">${meter(r.priority)} ${fmt(r.priority, 2)}</span>
-            </li>`).join("")}</ul>` : empty("Nothing to prioritise"), { flush: true, right: `<a class="btn sm ghost" href="#/recommendations">View all</a>` })}
+            </li>`).join("")}</ul>` : empty("Nothing to prioritise"), { flush: true, sub: "most severe, in the code the most other code depends on", right: `<a class="btn sm ghost" href="#/recommendations">View all</a>` })}
       </div>
       <div>
-        ${card("Riskiest files", risk.files?.length ? `<ul class="list">${risk.files.map((f) => `
+        ${card("Files most likely to break", risk.files?.length ? `<ul class="list">${risk.files.map((f) => `
             <li data-risk="${esc(f.file_path)}" style="cursor:pointer"><div class="grow"><div class="title mono" style="font-size:12.5px">${esc(shortPath(f.file_path, 44))}</div>
-            <div class="meta">${fmt(f.findings)} findings · defect ${pct(f.predictions.defect)} · debt ${pct(f.predictions.td)}</div></div>
-            <span>${meter(f.risk)}</span></li>`).join("")}</ul>` : empty("No risk model output", "Re-index to compute predictions."), { flush: true, right: `<a class="btn sm ghost" href="#/risk">View all</a>` })}
-        ${card("Recent questions", queries.queries?.length ? `<ul class="list">${queries.queries.map((x) => `
+            <div class="meta">${fmt(f.findings)} findings · ${pct(f.predictions.defect)} chance of a defect · ${pct(f.predictions.td)} chance of tech debt</div></div>
+            <span>${meter(f.risk)}</span></li>`).join("")}</ul>` : empty("No risk estimate yet", "Re-index the repository to compute one."), { flush: true, right: `<a class="btn sm ghost" href="#/risk">View all</a>` })}
+        ${card("Questions asked here", queries.queries?.length ? `<ul class="list">${queries.queries.map((x) => `
             <li data-requery="${esc(x.query)}" style="cursor:pointer"><div class="grow"><div class="title">${esc(x.query)}</div>
-            <div class="meta">${esc(timeAgo(x.created_at))} · ${fmt(x.elapsed_seconds, 1)} s · confidence ${pct(x.confidence)}${x.grounded ? "" : " · not grounded"}</div></div></li>`).join("")}</ul>` : empty("No questions yet"), { flush: true, sub: q.n ? `${fmt(q.n)} total · avg ${fmt(q.avg_latency, 1)} s` : "" })}
-        ${card("Index", `<dl class="kv">
+            <div class="meta">${esc(timeAgo(x.created_at))} · ${fmt(x.elapsed_seconds, 1)} s · confidence ${pct(x.confidence)}${x.grounded ? "" : " · not grounded"}</div></div></li>`).join("")}</ul>` : empty("No questions yet", "Ask one: answers cite the exact lines they come from."), { flush: true, sub: q.n ? `${fmt(q.n)} total · avg ${fmt(q.avg_latency, 1)} s` : "" })}
+        ${card("About this index", `<dl class="kv">
             <dt>Commit</dt><dd class="mono">${esc((detail.last_indexed_commit || "—").slice(0, 12))}</dd>
             <dt>Status</dt><dd>${esc(detail.status)}</dd>
             <dt>Analyzers</dt><dd>${(st.analysis?.tools || []).map((t) => `<span class="tag">${esc(t)}</span>`).join(" ") || "—"}</dd>
@@ -474,8 +484,8 @@ route("overview", async (view) => {
             <dt>Vector index</dt><dd>${fmt(st.knowledge_base?.vector?.chunks)} chunks (${esc(st.knowledge_base?.vector?.backend || "—")})</dd>
             <dt>History</dt><dd>${fmt(ing.commits)} commits · ${fmt(ing.issues)} issues · ${fmt(ing.pull_requests)} PRs${hist.top_authors?.length ? ` · top author ${esc(hist.top_authors[0][0])}` : ""}</dd>
           </dl>
-          ${phases.length ? `<h3 style="margin:14px 0 8px">Indexing time (s)</h3>${bars(phases, { valueFmt: (v) => fmt(v, 2) })}` : ""}`)}
-        ${card("Standards & Contract Audit", (() => {
+          ${phases.length ? `<h3 style="margin:14px 0 8px">How long each indexing stage took (seconds)</h3>${bars(phases, { valueFmt: (v) => fmt(v, 2) })}` : ""}`)}
+        ${card("API and contract checks", (() => {
             if (!audit || !audit.summary) return empty("Audit unavailable", "Local repository checkout needed.");
             const s = audit.summary;
             const summaryLine = `${fmt(s.endpoints_scanned)} endpoints · ${fmt(s.lifecycle_gaps)} lifecycle · ${fmt(s.ui_contract_gaps)} UI contract · ${fmt(s.auth_gaps)} auth · ${fmt(s.stub_handlers)} stubs`;
@@ -484,7 +494,7 @@ route("overview", async (view) => {
               (topAudit.length ? `<ul class="list">${topAudit.map((f) => `
                 <li>${sevBadge(f.severity)}<div class="grow"><div class="title">${esc(f.message)}</div>
                 <div class="meta mono">${esc(f.file_path)}:${esc(f.line_start)} · ${esc(f.rule_id)}</div></div></li>`).join("")}</ul>` : empty("No structural contract gaps found"));
-          })(), { sub: "lifecycle, auth, stubs & UI parity" })}
+          })(), { sub: "endpoints without login checks, half-built features, buttons calling missing routes" })}
         ${card("Self-audit", (() => {
             if (!selfAudit || selfAudit.status === "never_run") return empty("Not run yet", "RepoIntel re-checks every repository on a schedule and lists what is new since the last run.");
             if (!saRepo) return empty("This repository was not in the last run");
@@ -499,7 +509,7 @@ route("overview", async (view) => {
                 <div class="meta mono">${esc(f.file_path)}:${esc(f.line_start)} · ${esc(f.rule_id)}</div></div></li>`).join("")}</ul>` : "") +
               (goals.length ? `<h3 style="margin:12px 0 6px">ICE goals</h3><ul class="list">${goals.map((g) => `
                 <li><div class="grow"><div class="title">${esc(g.goal)}</div><div class="meta">${esc(g.maturity || g.error || "")}${g.progress ? ` · ${esc(g.progress)}` : ""}${g.auto_discovery && g.auto_discovery.startsWith("scheduled") ? " · cross-domain research started" : ""}</div></div></li>`).join("")}</ul>` : "");
-          })(), { sub: "what changed since the last scheduled run", right: `<button class="btn sm" id="sa-run">Run now</button>` })}
+          })(), { sub: "RepoIntel re-reads every repository daily and lists what changed", right: `<button class="btn sm" id="sa-run">Run now</button>` })}
       </div>
     </div>`;
   $("#sa-run")?.addEventListener("click", async (e) => {
@@ -511,6 +521,7 @@ route("overview", async (view) => {
     } catch (err) { toast(err.message, true); b.disabled = false; b.textContent = "Run now"; }
   });
   view.onclick = (e) => {
+    if (e.target.closest("[data-crit]")) { e.preventDefault(); state.findings.sev = "critical"; state.findings.page = 0; location.hash = "#/findings"; return; }
     const t = e.target.closest("[data-goto-type]"); if (t) { state.findings.type = t.dataset.gotoType; state.findings.page = 0; location.hash = "#/findings"; return; }
     const r = e.target.closest("[data-rec]"); if (r) { const f = findings.find((x) => x.id === r.dataset.rec); if (f) findingDrawer(f); return; }
     const k = e.target.closest("[data-risk]"); if (k) { location.hash = `#/risk?file=${encodeURIComponent(k.dataset.risk)}`; return; }
@@ -528,15 +539,15 @@ const SUGGESTED = [
 route("ask", async (view) => {
   const repo = currentRepo();
   view.innerHTML = `
-    <div class="page-head"><div><h1>Ask</h1><div class="desc">Evidence-grounded answers about <b>${esc(repo?.name || "")}</b>, with numbered sources you can open.</div></div></div>
+    <div class="page-head"><div><h1>Ask</h1><p class="answer-line">Ask anything about ${esc(repo?.name || "this repository")} in plain words.</p><div class="desc">Answers quote the lines of code they rely on as numbered sources you can open, and say so when the code does not settle the question. Not sure what to ask? Try “What does this project do?”, “Where is login handled?” or “What breaks if I change X?”.</div></div></div>
     <section class="card">
       <div class="ask-box">
         <label for="q" class="sr-only">Question</label>
         <textarea id="q" placeholder="e.g. Who calls validate_credentials, and what breaks if it changes?" maxlength="1000"></textarea>
         <div class="ask-row">
           <div class="seg" role="group" aria-label="Mode">
-            <button data-mode="answer" aria-pressed="${state.ask.mode === "answer"}" title="Retrieve evidence and stream an answer">Answer</button>
-            <button data-mode="investigate" aria-pressed="${state.ask.mode === "investigate"}" title="Multi-step agent with tool use (slower)">Investigate</button>
+            <button data-mode="answer" aria-pressed="${state.ask.mode === "answer"}" title="Finds the relevant code and answers in a few seconds">Quick answer</button>
+            <button data-mode="investigate" aria-pressed="${state.ask.mode === "investigate"}" title="Follows calls and reads several files before answering: slower, better for “why” and “how” questions">Dig deeper</button>
           </div>
           <span class="subtle" style="font-size:12.5px"><kbd>Ctrl</kbd>+<kbd>Enter</kbd> to run</span>
           <span style="flex:1"></span>
@@ -695,9 +706,16 @@ route("findings", async (view) => {
   const tools = [...new Set(all.flatMap((f) => (f.reported_by || [{ tool: f.tool }]).map((t) => t.tool)))].sort();
   const types = [...new Set(all.map((f) => f.finding_type))].sort();
   const PAGE = 50;
+  const topSev = ["critical", "blocker", "major"].find((v) => all.some((f) => f.severity === v && !isDismissed(f)));
   view.innerHTML = `
-    <div class="page-head"><div><h1>Findings</h1><div class="desc">${fmt(all.filter((f) => !isDismissed(f)).length)} open findings${all.some(isDismissed) ? `, ${fmt(all.filter(isDismissed).length)} triaged` : ""}, duplicates across analyzers merged.</div></div>
-      <div class="actions"><button class="btn" id="f-export">Export CSV</button></div></div>
+    <div class="page-head"><div><h1>Findings</h1>
+      ${(() => {
+        const open = all.filter((f) => !isDismissed(f)), crit = open.filter((f) => ["critical", "blocker"].includes(f.severity)).length;
+        const major = open.filter((f) => f.severity === "major").length;
+        return `<p class="answer-line">${crit ? `Start with the ${fmt(crit)} critical or blocking ${crit === 1 ? "problem" : "problems"}` : "Nothing critical"}${major ? `, then ${fmt(major)} major` : ""}; the other ${fmt(open.length - crit - major)} are minor or informational.</p>`;
+      })()}
+      <div class="desc">Problems found by reading the code (it is never run). Each is counted once even when several analyzers report it${all.some(isDismissed) ? `; ${fmt(all.filter(isDismissed).length)} you already triaged are hidden` : ""}. Click one to see the code, why it matters and how to fix it.</div></div>
+      <div class="actions">${!F.sev && !F.q && !F.type && !F.tool && topSev ? `<button class="btn primary" id="f-critfirst" data-sev="${topSev}">Show only ${topSev} problems</button>` : ""}<button class="btn" id="f-export">Export CSV</button></div></div>
     <div class="toolbar">
       <input type="search" class="grow" id="f-q" placeholder="Filter by message, rule or path" value="${esc(F.q)}" aria-label="Filter findings">
       <select id="f-sev" aria-label="Severity"><option value="">All severities</option>${["blocker", "critical", "major", "minor", "info"].map((s) => `<option value="${s}"${F.sev === s ? " selected" : ""}>${SEV_LABEL[s]}</option>`).join("")}</select>
@@ -750,6 +768,7 @@ route("findings", async (view) => {
   $("#f-type").onchange = (e) => { F.type = e.target.value; F.page = 0; paint(); };
   $("#f-tool").onchange = (e) => { F.tool = e.target.value; F.page = 0; paint(); };
   $("#f-dis").onchange = (e) => { F.showDismissed = e.target.checked; F.page = 0; paint(); };
+  $("#f-critfirst") && ($("#f-critfirst").onclick = () => { F.sev = $("#f-critfirst").dataset.sev; F.page = 0; render(); });
   $("#f-clear").onclick = () => { Object.assign(F, { sev: "", type: "", tool: "", q: "", page: 0, showDismissed: false }); render(); };
   $("#f-prev").onclick = () => { F.page--; paint(); };
   $("#f-next").onclick = () => { F.page++; paint(); };
@@ -772,7 +791,10 @@ route("recommendations", async (view) => {
     cached(`/api/v1/findings/${encodeURIComponent(state.repoId)}/recommendations?limit=50`), getFindings()]);
   const recs = d.recommendations || [];
   view.innerHTML = `
-    <div class="page-head"><div><h1>Priorities</h1><div class="desc">Findings ranked by severity and blast radius (callers affected), highest first. ${fmt(d.total)} ranked, top ${fmt(recs.length)} shown.</div></div></div>
+    <div class="page-head"><div><h1>Priorities</h1>
+      ${recs[0] ? `<p class="answer-line">Fix first: ${esc(String(recs[0].message).slice(0, 110))}${String(recs[0].message).length > 110 ? "…" : ""}</p>` : ""}
+      <div class="desc">Each finding is ranked by how serious it is times its ${term("blast radius", "blast radius")}: how much other code calls the place it is in. ${fmt(d.total)} ranked; the top ${fmt(recs.length)} are below.</div></div></div>
+    ${d.ranking === "partial" ? `<div class="notice" style="margin-bottom:12px"><span class="spinner"></span> Still measuring how much code depends on each finding (${fmt(d.impact_progress?.[0])} of ${fmt(d.impact_progress?.[1])} places so far, about a minute after a restart). Until then the order leans on severity. <a href="#" onclick="state.cache.clear();render();return false">Refresh</a></div>` : ""}
     <section class="card"><div class="table-wrap"><table>
       <thead><tr><th class="num">#</th><th>Priority</th><th>Severity</th><th>Finding</th><th>Location</th><th class="num">Impact</th></tr></thead>
       <tbody>${recs.length ? recs.map((r, i) => `
@@ -803,9 +825,9 @@ route("risk", async (view, params) => {
   const d = await cached(repoPath("/risk?limit=200"));
   const files = d.files || [];
   view.innerHTML = `
-    <div class="page-head"><div><h1>Risk</h1><div class="desc">Per-file defect and technical-debt predictions from the quality model, with the features that drive them. Predictions are model estimates, not measured defect rates.</div></div></div>
+    <div class="page-head"><div><h1>Risk</h1>${files[0] ? `<p class="answer-line">Review ${esc(shortPath(files[0].file_path, 60))} first: it is the file most likely to hide a defect.</p>` : ""}<div class="desc">An estimate, per file, of how likely it is to contain a defect or to slow future changes (technical debt), from its size, complexity, how often it changes and its findings. Click a file to see which of those drives its score. It is a guide for where to look, not a measurement.</div></div></div>
     <section class="card"><div class="table-wrap" style="max-height:calc(100vh - 220px)"><table>
-      <thead><tr><th>File</th><th>Risk</th><th class="num">Defect</th><th class="num">Debt</th><th class="num">Findings</th><th class="num">LOC</th><th class="num">Complexity</th><th class="num">Changes</th></tr></thead>
+      <thead><tr><th>File</th><th>Overall</th><th class="num" title="Estimated chance of a defect">Defect</th><th class="num" title="Estimated chance of technical debt">Debt</th><th class="num">Findings</th><th class="num" title="Lines of code">Lines</th><th class="num" title="Number of paths through the code; above 10 is hard to test">Complexity</th><th class="num" title="How often the file changed in Git history">Changes</th></tr></thead>
       <tbody>${files.length ? files.map((f, i) => `
         <tr class="clickable" data-i="${i}">
           <td><span class="loc">${esc(shortPath(f.file_path, 52))}</span></td>
@@ -816,7 +838,7 @@ route("risk", async (view, params) => {
           <td class="num">${fmt(f.features.loc)}</td>
           <td class="num">${fmt(f.features.cyclomatic_complexity)}</td>
           <td class="num">${fmt(f.features.change_frequency)}</td>
-        </tr>`).join("") : `<tr><td colspan="8">${empty("No predictions", "The quality model has not scored this repository. Re-index it.")}</td></tr>`}</tbody>
+        </tr>`).join("") : `<tr><td colspan="8">${empty("No risk estimate yet", "Re-index this repository on the Repositories page to compute one.")}</td></tr>`}</tbody>
     </table></div></section>`;
   const open = async (f) => {
     openDrawer(f.file_path, `model ${esc(f.model_version || "")} · risk ${pct(f.risk)}`, `
@@ -882,21 +904,21 @@ route("health", async (view, params) => {
   const gaps = (g.findings || []).filter((f) => !gapType || f.finding_type === gapType);
   const gradeColor = { A: "var(--good)", B: "var(--good)", C: "var(--warning)", D: "var(--serious)", F: "var(--critical)" }[h.grade] || "var(--text)";
   view.innerHTML = `
-    <div class="page-head"><div><h1>Health &amp; gaps</h1><div class="desc">Score = 100 − penalty per 1,000 lines, where penalty = 10 × blocker + 5 × critical + 1 × major + 0.1 × minor (duplicates merged, dismissed findings excluded).</div></div></div>
+    <div class="page-head"><div><h1>Health &amp; gaps</h1><p class="answer-line">Grade ${esc(h.grade)}${g.total_gaps ? `, with ${fmt(g.total_gaps)} half-built ${g.total_gaps === 1 ? "feature" : "features"} or loose ends` : ", and no half-built features found"}.</p><div class="desc">The grade starts at 100 and loses points for each finding per 1,000 lines, more for serious ones (blocker 10, critical 5, major 1, minor 0.1). Gaps are features that look unfinished: something that can be created but never deleted, a route nothing calls, a button that calls a route that does not exist.</div></div></div>
     <div class="grid cols-3">
       <div class="card stat"><div class="label">Health grade</div><div class="grade"><span class="letter" style="color:${gradeColor}">${esc(h.grade)}</span><span class="score">${fmt(h.health_score, 1)} / 100</span></div>
-        <div class="foot">${h.lines_of_code ? `${fmt(h.penalty_per_kloc, 1)} penalty points per 1,000 lines · ${fmt(h.lines_of_code)} lines` : ""}</div></div>
-      ${stat("Gaps", fmt(g.total_gaps), Object.entries(g.by_type || {}).map(([k, v]) => `${fmt(v)} ${esc(typeLabel(k).toLowerCase())}`).join(" · "))}
-      ${stat("Architecture rule violations", fmt(intent.total ?? (intent.violations || []).length), intent.has_intent === false ? "No .repointel/architecture.yml declared" : "from declared architecture rules")}
+        <div class="foot">${h.lines_of_code ? `loses ${fmt(h.penalty_per_kloc, 1)} points per 1,000 lines, over ${fmt(h.lines_of_code)} lines` : ""}</div></div>
+      ${stat("Loose ends", fmt(g.total_gaps), Object.entries(g.by_type || {}).map(([k, v]) => `${fmt(v)} ${esc(typeLabel(k).toLowerCase())}`).join(" · "))}
+      ${stat("Broken layering rules", fmt(intent.total ?? (intent.violations || []).length), intent.has_intent === false ? "no rules written yet (.repointel/architecture.yml)" : "code that depends on what your rules forbid")}
     </div>
     <div class="grid split" style="margin-top:16px">
       <div>${card(`Gaps${gapType ? ` · ${typeLabel(gapType)}` : ""}`, `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Severity</th><th>Gap</th><th>Location</th></tr></thead><tbody>
-          ${gaps.length ? gaps.map((f, i) => `<tr class="clickable" data-g="${i}"><td>${sevBadge(f.severity)}</td><td><div class="msg">${esc(f.message)}</div><div class="subtle" style="font-size:12px">${esc(typeLabel(f.finding_type))}</div></td><td><span class="loc">${esc(shortPath(f.file_path, 34))}:${esc(f.line_start)}</span></td></tr>`).join("") : `<tr><td colspan="3">${empty("No gaps")}</td></tr>`}
+          ${gaps.length ? gaps.map((f, i) => `<tr class="clickable" data-g="${i}"><td>${sevBadge(f.severity)}</td><td><div class="msg">${esc(f.message)}</div><div class="subtle" style="font-size:12px">${esc(typeLabel(f.finding_type))}</div></td><td><span class="loc">${esc(shortPath(f.file_path, 34))}:${esc(f.line_start)}</span></td></tr>`).join("") : `<tr><td colspan="3">${empty("No loose ends found", "Every feature RepoIntel can trace looks complete.")}</td></tr>`}
         </tbody></table></div>`, { flush: true, right: gapType ? `<a class="btn sm ghost" href="#/health">Show all</a>` : "" })}</div>
       <div>
-        ${card("Severity mix", severityStack(h.by_severity || {}))}
-        ${card("Gaps by type", bars(Object.entries(g.by_type || {}).map(([k, v]) => ({ label: typeLabel(k), value: v, key: k })).sort((a, b) => b.value - a.value), { onClickAttr: (i) => `data-gap="${esc(i.key)}"` }), { sub: "click to filter" })}
-        ${card("Architecture rules", (intent.violations || []).length ? `<ul class="list">${intent.violations.map((v) => `<li>${sevBadge(v.severity)}<div class="grow"><div class="title">${esc(v.message)}</div><div class="meta mono">${esc(v.rule_id)}</div></div></li>`).join("")}</ul>` : empty("No violations", intent.has_intent === false ? "Add .repointel/architecture.yml to declare allowed dependencies." : "All declared dependency rules hold."), { flush: true })}
+        ${card("How serious the findings are", severityStack(h.by_severity || {}))}
+        ${card("Kinds of loose ends", bars(Object.entries(g.by_type || {}).map(([k, v]) => ({ label: typeLabel(k), value: v, key: k })).sort((a, b) => b.value - a.value), { onClickAttr: (i) => `data-gap="${esc(i.key)}"` }), { sub: "click one to list only those" })}
+        ${card("Layering rules", (intent.violations || []).length ? `<ul class="list">${intent.violations.map((v) => `<li>${sevBadge(v.severity)}<div class="grow"><div class="title">${esc(v.message)}</div><div class="meta mono">${esc(v.rule_id)}</div></div></li>`).join("")}</ul>` : empty("Nothing breaks your rules", intent.has_intent === false ? "Write which parts may depend on which in .repointel/architecture.yml, and RepoIntel checks every change against it." : "Every dependency follows the rules you wrote."), { flush: true })}
       </div>
     </div>`;
   view.onclick = (e) => {
@@ -909,8 +931,8 @@ route("health", async (view, params) => {
 route("repositories", async (view) => {
   await loadRepos();
   view.innerHTML = `
-    <div class="page-head"><div><h1>Repositories</h1><div class="desc">Indexed repositories. Re-sync to pick up new commits incrementally.</div></div></div>
-    ${card("Index a repository", `
+    <div class="page-head"><div><h1>Repositories</h1><div class="desc">The repositories RepoIntel has read. It never runs their code. “Update” re-reads only what changed since the last time; a first read of a large project takes a few minutes.</div></div></div>
+    ${card("Add a repository", `
       <form id="ing-form" style="display:grid;gap:10px">
         <div class="toolbar" style="margin:0;align-items:flex-end">
           <label class="field grow">Local path or GitHub URL<input type="text" id="ing-url" required placeholder="C:\\path\\to\\repo  or  https://github.com/owner/repo"></label>
@@ -934,10 +956,10 @@ route("repositories", async (view) => {
           <td><span class="loc" title="${esc(r.url)}">${esc(shortPath(r.url, 44))}</span></td>
           <td class="num" style="white-space:nowrap">
             <button class="btn sm" data-select="${esc(r.id)}">Open</button>
-            <button class="btn sm" data-sync="${esc(r.id)}">Re-sync</button>
+            <button class="btn sm" data-sync="${esc(r.id)}" title="Re-read only what changed since the last time">Update</button>
             <button class="btn sm" data-remove="${esc(r.id)}" title="Remove this repository and its index">Remove</button>
           </td>
-        </tr>`).join("") : `<tr><td colspan="6">${empty("No repositories indexed yet")}</td></tr>`}</tbody>
+        </tr>`).join("") : `<tr><td colspan="6">${empty("No repositories yet")}</td></tr>`}</tbody>
     </table></div></section>`;
   $("#ing-form").onsubmit = async (e) => {
     e.preventDefault();
@@ -947,7 +969,7 @@ route("repositories", async (view) => {
       const job = await api("/api/v1/ingest", { method: "POST", body: {
         repo_url: $("#ing-url").value.trim(), branch: $("#ing-branch").value.trim() || "main",
         fetch_github_data: $("#ing-gh").checked, exclude_patterns: exclude, background: true } });
-      toast("Indexing started — you can keep using the dashboard");
+      toast("Reading the repository; you can keep using the app and it will appear here when ready");
       $("#ing-out").innerHTML = "";
       watchJobs();
     } catch (err) { $("#ing-out").innerHTML = errorBox(err); }
@@ -965,9 +987,9 @@ route("repositories", async (view) => {
       try {
         const r = await api(`/api/v1/ingest/update/${encodeURIComponent(y.dataset.sync)}`, { method: "POST" });
         state.cache.clear();
-        toast(r.changed_files != null ? `Re-synced: ${r.changed_files} changed files` : "Re-synced");
+        toast(r.changed_files != null ? (r.changed_files ? `Updated: ${r.changed_files} changed ${r.changed_files === 1 ? "file" : "files"} re-read` : "Already up to date") : "Updated");
         render();
-      } catch (err) { toast(err.message, true); y.disabled = false; y.textContent = "Re-sync"; }
+      } catch (err) { toast(err.message, true); y.disabled = false; y.textContent = "Update"; }
     }
   };
 });
@@ -1008,7 +1030,7 @@ async function watchJobs() {
   const box = $("#jobs");
   const recent = jobs.filter((j) => Date.now() / 1000 - j.created_at < 3600).slice(0, 5);
   if (box) {
-    box.innerHTML = recent.length ? card("Indexing jobs", `<ul class="list">${recent.map((j) => {
+    box.innerHTML = recent.length ? card("Reading now", `<ul class="list">${recent.map((j) => {
       const el = j.started_at ? Math.round((j.finished_at || Date.now() / 1000) - j.started_at) : 0;
       const badge = j.status === "succeeded" ? `<span class="badge good"><span class="dot"></span>Done</span>`
         : j.status === "failed" ? `<span class="badge sev-critical"><span class="dot"></span>Failed</span>`
@@ -1032,6 +1054,9 @@ async function watchJobs() {
 
 // ------------------------------------------------------------------ ICE goals & research
 const KINDS = ["goal", "requirement", "quality_objective", "constraint", "risk", "open_question", "milestone", "assumption", "decision"];
+const MATURITY_WORDS = { no_candidate: "nothing found yet", scaffolded: "started, skeleton only", candidate: "probably there", connected: "built and wired in",
+  tested: "built and tested", verified: "verified", runtime_observed: "seen working" };
+const CLARITY_WORDS = { 1: "vague", 2: "taking shape", 3: "mostly clear", 4: "measurable" };
 const MATURITY = ["no_candidate", "scaffolded", "candidate", "connected", "tested", "verified", "runtime_observed"];
 async function renderGoals(connected) {
   const box = $("#ice-goals");
@@ -1045,18 +1070,18 @@ async function renderGoals(connected) {
   const goals = (data.goals || []).filter((g) => !["abandoned", "superseded"].includes(g.status)).sort((a, b) => (a.priority ?? 9) - (b.priority ?? 9));
   const mat = (g) => {
     const m = g.latest_maturity?.maturity;
-    if (!m) return `<span class="subtle">not assessed</span>`;
+    if (!m) return `<span class="subtle">not checked yet</span>`;
     const i = MATURITY.indexOf(m);
-    return `<span data-tip="${esc(g.latest_maturity.note || "")}">${meter((i + 1) / MATURITY.length)} ${esc(m.replace(/_/g, " "))}</span>`;
+    return `<span data-tip="${esc(g.latest_maturity.note || "")}">${meter((i + 1) / MATURITY.length)} ${esc(MATURITY_WORDS[m] || m.replace(/_/g, " "))}</span>`;
   };
   box.innerHTML = `<div class="grid split">
     <div>${card(`Goals for ${repo?.name || ""}`, goals.length ? `<div class="table-wrap"><table>
-        <thead><tr><th>P</th><th>Goal</th><th>Clarity</th><th>Code maturity</th><th></th></tr></thead>
+        <thead><tr><th title="Priority">P</th><th>Goal</th><th title="How clearly the goal is defined">How clear</th><th title="What RepoIntel found in the code for this goal">In the code</th><th></th></tr></thead>
         <tbody>${goals.map((g) => `<tr>
           <td class="num">${g.priority ? `P${esc(g.priority)}` : "—"}</td>
           <td><div class="msg">${esc(g.statement)}</div>
             <div class="subtle" style="font-size:12px">${esc(g.kind.replace(/_/g, " "))}${(g.tags || []).map((t) => ` <span class="tag">${esc(t)}</span>`).join("")}${g.success_criteria ? ` · done when: ${esc(g.success_criteria)}` : ""}${g.target_date ? ` · by ${esc(g.target_date)}` : ""}</div></td>
-          <td>${esc(g.clarity_level)} / 4</td>
+          <td>${esc(CLARITY_WORDS[g.clarity_level] || `${g.clarity_level} / 4`)}</td>
           <td>${mat(g)}</td>
           <td><div class="row-actions"><button class="btn sm" data-sync="${esc(g.goal_id)}" title="Check this goal against ${esc(repo?.name || "")}'s code graph">Check code</button>
             ${g.status === "satisfied" ? `<span class="badge good"><span class="dot"></span>Done</span>` : `<button class="btn sm" data-gstatus="satisfied" data-goal="${esc(g.goal_id)}" title="Mark this goal as achieved">Done</button>`}
@@ -1150,24 +1175,25 @@ route("lab", async (view) => {
   const mine = (list.proposals || []).filter((p) => p.repo_id === state.repoId);
   view.innerHTML = `
     <div class="page-head"><div><h1>Improvement Lab <span class="badge">beta</span></h1>
-      <div class="desc">An LLM proposes a change for <b>${esc(repo?.name || "")}</b>; it is made in a sandbox copy, checked by guards and your tests, and only written to your files when you press Apply. Every apply can be reverted.</div></div></div>
+      <p class="answer-line">Describe a change; the Lab drafts it, tests it, and waits for your yes.</p>
+      <div class="desc">A language model writes the change in a copy of ${esc(repo?.name || "the repository")}, never in your files. Safety checks and your tests run on the copy. Your files change only when you press Apply, and Revert undoes it in one click.</div></div></div>
     <div class="grid split">
-      <div>${card("Proposals", mine.length ? `<div class="table-wrap"><table>
+      <div>${card("Drafts", mine.length ? `<div class="table-wrap"><table>
           <thead><tr><th>Status</th><th>Task</th><th>Files</th><th>Result</th></tr></thead>
           <tbody>${mine.map((p) => `<tr class="clickable" data-p="${esc(p.id)}">
             <td>${labBadge(p.status)}</td>
             <td><div class="msg">${esc(p.instruction.slice(0, 140))}</div><div class="subtle" style="font-size:12px">${esc(p.engine)} · ${esc(timeAgo(new Date(p.created_at * 1000).toISOString()))}</div></td>
             <td class="mono" style="font-size:12px">${(p.files || []).map(esc).join("<br>")}</td>
             <td class="subtle" style="font-size:12.5px">${esc(p.summary || "")}</td></tr>`).join("")}</tbody></table></div>`
-        : empty("No proposals yet", "Describe a change on the right, or use “Propose a fix” on a finding."), { flush: !!mine.length })}</div>
-      <div>${card("New proposal", `<form id="lab-form" style="display:grid;gap:8px">
+        : empty("No drafts yet", "Describe a change on the right, or press “Draft a fix” on any finding."), { flush: !!mine.length })}</div>
+      <div>${card("Describe a change", `<form id="lab-form" style="display:grid;gap:8px">
           <label class="field">What should change?<textarea id="lab-ins" rows="5" required minlength="10" placeholder="e.g. Use hashlib.sha256 with a per-user salt instead of md5 in hash_password; keep the function signature.">${esc(pre.instruction || "")}</textarea></label>
-          <label class="field">Files it may edit (optional — leave blank to auto-discover via search & graph)<input type="text" id="lab-files" value="${esc(pre.files || "")}" placeholder="auto-discover (or e.g. demo_shop/auth.py)"></label>
+          <label class="field">Files it may change (optional: leave empty and it finds them from the code map)<input type="text" id="lab-files" value="${esc(pre.files || "")}" placeholder="auto-discover (or e.g. demo_shop/auth.py)"></label>
           <div class="toolbar" style="margin:0">
             <label class="field">Engine<select id="lab-engine"><option value="litellm">LiteLLM (SEARCH/REPLACE)</option>${status.engines.aider.path ? '<option value="aider">aider</option>' : ""}</select></label>
-            <label class="field grow">Test command (optional, auto-detected)<input type="text" id="lab-test" placeholder="python -m pytest tests -q"></label>
+            <label class="field grow">Test command (optional: it finds your tests itself)<input type="text" id="lab-test" placeholder="python -m pytest tests -q"></label>
           </div>
-          <div><button class="btn primary">Create proposal</button></div></form>
+          <div><button class="btn primary">Draft it</button></div></form>
           <div class="subtle" style="font-size:12px;margin-top:10px">Models (in fallback order): ${(status.engines.litellm.models || []).map((m) => `<span class="tag">${esc(m)}</span>`).join(" ")}<br>
           Writes are limited to <span class="mono">${esc(status.allowed_root)}</span>.</div>`)}</div>
     </div>`;
@@ -1178,7 +1204,7 @@ route("lab", async (view) => {
         repo_id: state.repoId, instruction: $("#lab-ins").value.trim(),
         files: $("#lab-files").value.split(",").map((x) => x.trim()).filter(Boolean),
         engine: $("#lab-engine").value, test_command: $("#lab-test").value.trim() || null } });
-      toast("Proposal started — baseline tests, edit, guards and tests run in a sandbox");
+      toast("Drafting in a sandbox copy: tests before, the edit, safety checks, tests after");
       render();
       setTimeout(() => openLab(p.id), 300);
     } catch (err) { toast(err.message, true); }
@@ -1207,20 +1233,20 @@ async function openLab(pid) {
     <section><h3 style="margin-bottom:6px">Checks</h3>
       <dl class="kv">
         <dt>Guards</dt><dd>${v.ok === undefined ? "—" : v.ok ? "all passed" : `${issues.filter((i) => i.blocking).length} blocking issue(s)`}</dd>
-        <dt>Tests before</dt><dd>${tb.skipped ? "no test command" : `${fmt(tb.passed)} passed · ${fmt(tb.failed)} failed${tb.seconds ? ` · ${fmt(tb.seconds, 1)} s` : ""}`}</dd>
-        <dt>Tests after</dt><dd>${ta.skipped || !Object.keys(ta).length ? "—" : `${fmt(ta.passed)} passed · ${fmt(ta.failed)} failed`}${(v.tests_fixed || []).length ? ` · fixes ${v.tests_fixed.length}` : ""}</dd>
-        <dt>Change size</dt><dd>${v.files_changed ? `${v.files_changed} file(s) · +${fmt(v.lines_added)} / −${fmt(v.lines_removed)}` : "—"}</dd>
-        <dt>Edits rejected</dt><dd>${(v.rejected_blocks || p.edit?.rejected || []).length || 0} (SEARCH text not found / ambiguous / out of scope)</dd>
+        <dt>Your tests, before</dt><dd>${tb.skipped ? "no test command" : `${fmt(tb.passed)} passed · ${fmt(tb.failed)} failed${tb.seconds ? ` · ${fmt(tb.seconds, 1)} s` : ""}`}</dd>
+        <dt>Your tests, after</dt><dd>${ta.skipped || !Object.keys(ta).length ? "—" : `${fmt(ta.passed)} passed · ${fmt(ta.failed)} failed`}${(v.tests_fixed || []).length ? ` · fixes ${v.tests_fixed.length}` : ""}</dd>
+        <dt>How big the change is</dt><dd>${v.files_changed ? `${v.files_changed} file(s) · +${fmt(v.lines_added)} / −${fmt(v.lines_removed)}` : "—"}</dd>
+        <dt>Stopped by a safety check</dt><dd>${(v.rejected_blocks || p.edit?.rejected || []).length || 0} (SEARCH text not found / ambiguous / out of scope)</dd>
       </dl>
       ${issues.length ? `<ul class="list" style="margin:8px -18px 0">${issues.map((i) => `<li>${i.blocking ? sevBadge("critical") : sevBadge("minor")}<div class="grow"><div class="title">${esc(i.guard.replace(/_/g, " "))}</div><div class="meta">${esc(i.file)} ${esc(i.detail)}</div></div></li>`).join("")}</ul>` : ""}
     </section>
-    ${p.review && p.review.verdict ? `<section><h3 style="margin-bottom:6px">Independent review</h3>
+    ${p.review && p.review.verdict ? `<section><h3 style="margin-bottom:6px">Second opinion (another model)</h3>
       <div class="notice"><b>${esc(p.review.verdict)}</b> by <span class="mono">${esc(p.review.model || "—")}</span>${p.review.independent === false ? " (same model as the author)" : ""} — ${esc(p.review.summary || "")}
       ${(p.review.issues || []).length ? `<ul style="margin:6px 0 0;padding-left:18px">${p.review.issues.map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}</div></section>` : ""}
-    ${p.diff ? `<section><h3 style="margin-bottom:6px">Proposed change</h3>${diffHtml(p.diff)}</section>` : ""}
+    ${p.diff ? `<section><h3 style="margin-bottom:6px">The change</h3>${diffHtml(p.diff)}</section>` : ""}
     <div class="toolbar">
-      ${p.status === "ready" ? `<button class="btn primary" data-lab="apply">Apply to repository</button>` : ""}
-      ${p.status === "review" ? `<label class="subtle" style="font-size:12.5px;display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="lab-ack"> I read the warnings and the diff</label><button class="btn primary" data-lab="apply" id="lab-ack-btn" disabled>Apply to repository</button>` : ""}
+      ${p.status === "ready" ? `<button class="btn primary" data-lab="apply">Apply to my files</button>` : ""}
+      ${p.status === "review" ? `<label class="subtle" style="font-size:12.5px;display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="lab-ack"> I read the warnings and the diff</label><button class="btn primary" data-lab="apply" id="lab-ack-btn" disabled>Apply to my files</button>` : ""}
       ${p.status === "rejected" && p.diff ? `<label class="subtle" style="font-size:12.5px;display:inline-flex;gap:6px;align-items:center"><input type="checkbox" id="lab-force"> I reviewed it — allow applying despite the guards</label><button class="btn" data-lab="apply" id="lab-force-btn" disabled>Apply anyway</button>` : ""}
       ${p.status === "applied" ? `<button class="btn primary" data-lab="revert">Revert</button>` : ""}
       ${["ready", "review", "rejected", "failed", "reverted"].includes(p.status) ? `<button class="btn" data-lab="discard">Discard</button>` : ""}
@@ -1234,7 +1260,7 @@ async function openLab(pid) {
     try {
       if (act === "discard") await api(`/api/v1/lab/proposals/${pid}`, { method: "DELETE" });
       else await api(`/api/v1/lab/proposals/${pid}/${act}${act === "apply" && p.status === "rejected" ? "?force=true" : act === "apply" && p.status === "review" ? "?acknowledge=true" : ""}`, { method: "POST" });
-      toast({ apply: "Applied — use Revert to undo", revert: "Reverted to the original files", discard: "Proposal discarded" }[act]);
+      toast({ apply: "Applied to your files. Revert undoes it.", revert: "Reverted to the original files", discard: "Draft thrown away" }[act]);
       state.cache.clear();
       if (act === "discard") closeDrawer(); else openLab(pid);
       if (currentRoute().name === "lab") render();

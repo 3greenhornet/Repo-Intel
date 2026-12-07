@@ -89,7 +89,8 @@ _PROXY_GET = [re.compile(p) for p in (
     rf"/decisions/{_ID}/attribution",
 )]
 _PROXY_POST = [re.compile(p) for p in (
-    r"/autopilot/(step|pause|resume)",
+    r"/autopilot/(step|pause|resume|run)",
+    r"/autonomy",
     rf"/actions/{_ID}/(approve|reject|execute)",
     rf"/contradictions/{_ID}/resolve", rf"/gaps/{_ID}/resolve", rf"/predictions/{_ID}/resolve",
     rf"/proposed-edges/{_ID}/(accept|reject)",

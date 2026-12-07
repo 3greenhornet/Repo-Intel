@@ -617,3 +617,64 @@ h1 { font-family: var(--display); font-weight: 400; font-size: 25px; letter-spac
 .row-actions { display: flex; flex-wrap: wrap; gap: 4px; min-width: 128px; max-width: 200px; }
 /* Cards side by side in a grid must line up: the stacked-card spacing does not apply there. */
 .grid > .card + .card { margin-top: 0; }
+
+/* ICE at work (FIX-UI-RUN): a terminal-like step log, calm: one accent, motion only on the live line. */
+.run-buttons { display: inline-flex; gap: 6px; flex-wrap: wrap; }
+.run-buttons .btn svg { margin-right: 6px; vertical-align: -2px; }
+.home-run { display: flex; gap: 16px; align-items: center; justify-content: space-between; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.home-run-text { max-width: 70ch; color: var(--text-2); font-size: 13.5px; }
+.run-head { display: flex; gap: 10px; align-items: center; margin-bottom: 12px; }
+.run-log { list-style: none; margin: 0; padding: 0; border-left: 1px solid var(--border-strong); }
+.run-log li { display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; align-items: baseline; padding: 6px 0 6px 0; margin-left: -11px; animation: runIn .25s ease-out; }
+.run-log .ic { width: 22px; height: 22px; display: grid; place-items: center; background: var(--surface); border: 1px solid var(--border-strong); border-radius: 50%; font-size: 11px; color: var(--text-2); }
+.run-log .k-tool .ic { color: var(--accent); border-color: var(--accent); }
+.run-log .k-llm .ic { color: var(--text); }
+.run-log .k-result .ic { color: var(--good); border-color: currentColor; }
+.run-log .k-warn .ic { color: var(--warning); border-color: currentColor; }
+.run-log .tx { font-size: 13.5px; line-height: 1.45; }
+.run-log .k-result .tx { font-weight: 600; }
+.run-log .who { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-3); margin-right: 2px; }
+.run-log .t { font-size: 11.5px; color: var(--text-3); }
+.run-log li.now .ic { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); }
+.run-log.other { opacity: .65; }
+.run-outcome { margin-top: 16px; padding: 14px 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.dotpulse { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); animation: pulse 1.1s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; transform: scale(.7); } }
+@keyframes runIn { from { opacity: 0; transform: translateY(3px); } }
+.strip-open { margin-left: 8px; }
+.dial { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+.dial button { text-align: left; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text-2); cursor: pointer; display: grid; gap: 2px; font: inherit; font-size: 12.5px; }
+.dial button b { font-size: 16px; color: var(--text); font-family: var(--display); font-weight: 400; }
+.dial button[aria-checked="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface)); color: var(--text); }
+.dial button:hover { border-color: var(--border-strong); }
+@media (prefers-reduced-motion: reduce) { .run-log li, .dotpulse { animation: none; } }
+
+/* Map focus and light trails (FIX-UI-MAP2): the picture stays calm until you point at something. */
+.map-svg .edge.minor { opacity: 0; }
+.map-svg.all-edges .edge.minor { opacity: .55; }
+.map-svg.focus .edge.minor.lit { opacity: 1; }
+.map-svg .edge.lit { stroke: var(--text-3); }
+.map-svg.focus .node.dim rect { fill: var(--bg); stroke: var(--border); }
+.map-svg.focus .node.dim { opacity: .28; filter: grayscale(1); }
+.map-svg.focus .edge.dim { opacity: .06; }
+.map-svg .node.lit rect { stroke: var(--accent); stroke-width: 2; }
+.map-svg .trail { fill: none; stroke-linecap: round; stroke-dasharray: 2 16; animation: mapFlow 1.1s linear infinite; pointer-events: none; }
+.map-svg .trail.out { stroke: var(--accent); filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--accent) 70%, transparent)); }
+.map-svg .trail.in { stroke: var(--text); opacity: .75; filter: drop-shadow(0 0 2px color-mix(in srgb, var(--text) 50%, transparent)); }
+.map-svg .trail.imports { stroke-dasharray: .5 10; animation-duration: 1.6s; }
+.map-svg .trail.cycle { stroke: var(--warning); filter: drop-shadow(0 0 2.5px color-mix(in srgb, var(--warning) 60%, transparent)); }
+@keyframes mapFlow { to { stroke-dashoffset: -18; } }
+.grid.split.map-wide { grid-template-columns: minmax(0, 1fr); }
+.linkish { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; font-size: inherit; }
+.linkish:hover { text-decoration: underline; }
+@media (prefers-reduced-motion: reduce) { .map-svg .trail { animation: none; stroke-dasharray: none; opacity: .6; } }
+
+/* Guidance (FIX-UI-GUIDE) */
+.next-steps { display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; margin: 28px 0 8px; padding-top: 14px; border-top: 1px solid var(--border); }
+.next-steps a { font-weight: 500; }
+.guide-card { position: fixed; right: 22px; bottom: 52px; width: min(380px, calc(100vw - 44px)); z-index: 60; background: var(--surface-2); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 14px 16px; box-shadow: 0 10px 30px rgba(0,0,0,.35); animation: runIn .2s ease-out; }
+.guide-card h3 { font-family: var(--display); font-weight: 400; font-size: 18px; margin: 2px 0 6px; }
+.guide-card p { margin: 0; color: var(--text-2); line-height: 1.5; font-size: 13.5px; }
+#nav a.tour-here { outline: 1px solid var(--accent); outline-offset: -1px; }
+.brand-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.drawer.open ~ #guide-card { display: none; }

@@ -105,7 +105,7 @@ def _warm_models() -> None:
         log = get_logger(__name__)
         t0 = time.monotonic()
         try:
-            _, phase2 = get_pipelines()
+            phase1, phase2 = get_pipelines()
         except Exception as exc:
             log.warning(f"warm-up: pipelines unavailable ({exc})")
             return
@@ -123,6 +123,18 @@ def _warm_models() -> None:
             except Exception as exc:
                 log.warning(f"warm-up: {name} skipped ({exc})")
         log.info(f"warm-up complete in {time.monotonic() - t0:.1f}s")
+        # FIX-UI-PRIO2: the first Priorities call after a restart computes impact for every
+        # finding (~90 s on a large repo). Do it now for the most recently indexed repository,
+        # so the page people open first is already cached. Best effort, one repo only.
+        try:
+            repos = [r for r in phase1.db.list_repositories() if r.get("status") == "ready"]
+            repos.sort(key=lambda r: str(r.get("last_indexed_at") or ""), reverse=True)
+            if repos:
+                t1 = time.monotonic()
+                recommendations(repos[0]["id"], limit=10)
+                log.info(f"warm-up: priorities for {repos[0].get('name')} in {time.monotonic() - t1:.1f}s")
+        except Exception as exc:
+            log.warning(f"warm-up: priorities skipped ({exc})")
 
     threading.Thread(target=_warm, name="repointel-warmup", daemon=True).start()
 # Trusted callers that skip the limiter, e.g. a co-located ICE instance
@@ -650,14 +662,14 @@ def recommendations(repo_id: str, limit: int = 10):
     # FIX-UI-PRIO: impact per symbol depends only on the index, not on triage, so it is cached per
     # index version; the repo scope is built once instead of once per symbol. Before: ~14 min for
     # ICE-improved (4.5k findings, 1.6k symbols), which also starved every other request.
+    # FIX-UI-PRIO2: the cold computation (~60-90 s) runs in a background thread, once per index
+    # version; until it finishes this answers at once, ranked by severity plus whatever impact is
+    # already known, and says so ("ranking": "partial"). No request waits on it any more.
     record = phase1.db.get_repository(repo_id) or {}
     stamp = (repo_id, str(record.get("last_indexed_at") or ""), str(record.get("last_indexed_commit") or ""))
-    impact_cache = _IMPACT_CACHE.get(stamp)
-    if impact_cache is None:
-        for k in [k for k in _IMPACT_CACHE if k[0] == repo_id]:
-            _IMPACT_CACHE.pop(k, None)
-        impact_cache = _IMPACT_CACHE[stamp] = {}
-    scope = graph._repo_symbol_ids(repo_id) if hasattr(graph, "_repo_symbol_ids") else None
+    symbols = sorted({extract_symbol(r["message"]) or "" for r in rows} - {""})
+    impact_cache = _start_impact_job(graph, repo_id, stamp, symbols)
+    done = stamp in _IMPACT_DONE
     for r in rows:
         finding = Finding(
             id=r["id"], tool=r["tool"], rule_id=r["rule_id"] or "",
@@ -665,9 +677,6 @@ def recommendations(repo_id: str, limit: int = 10):
             finding_type=r["finding_type"], file_path=r["file_path"],
             line_start=r["line_start"] or 0, line_end=r["line_end"] or 0)
         symbol_name = extract_symbol(r["message"]) or ""
-        if symbol_name and symbol_name not in impact_cache:
-            impact_cache[symbol_name] = (graph.get_impact_analysis(repo_id, symbol_name, scope=scope)
-                                         if scope is not None else graph.get_impact_analysis(repo_id, symbol_name))
         impact = impact_cache.get(symbol_name, []) if symbol_name else []
         impact_list = [i.get("node_id", "") for i in impact][:10] or [r["file_path"]]
         recs.append({
@@ -679,7 +688,51 @@ def recommendations(repo_id: str, limit: int = 10):
             "reported_by": [s.get("tool") for s in r.get("reported_by", [])],
         })
     recs.sort(key=lambda x: (-x["priority"], x["file"] or "", x["lines"]))
-    return {"recommendations": recs[:max(1, limit)], "total": len(recs)}
+    return {"recommendations": recs[:max(1, limit)], "total": len(recs),
+            "ranking": "complete" if done else "partial",
+            "impact_progress": [len(impact_cache), len(symbols)]}
+
+
+_IMPACT_DONE: set = set()
+_IMPACT_RUNNING: set = set()
+_IMPACT_LOCK = threading.Lock()
+
+
+def _start_impact_job(graph, repo_id: str, stamp: tuple, symbols: list[str]) -> dict:
+    """Return the (possibly still filling) impact cache for this index version, starting the one
+    background computation for it if none is running. Never blocks the caller."""
+    with _IMPACT_LOCK:
+        cache = _IMPACT_CACHE.get(stamp)
+        if cache is None:
+            for k in [k for k in _IMPACT_CACHE if k[0] == repo_id]:
+                _IMPACT_CACHE.pop(k, None)
+                _IMPACT_DONE.discard(k)
+            cache = _IMPACT_CACHE[stamp] = {}
+        if stamp in _IMPACT_DONE or stamp in _IMPACT_RUNNING:
+            return cache
+        _IMPACT_RUNNING.add(stamp)
+
+    def _job() -> None:
+        log = get_logger(__name__)
+        t0 = time.monotonic()
+        try:
+            scope = graph._repo_symbol_ids(repo_id) if hasattr(graph, "_repo_symbol_ids") else None
+            for name in symbols:
+                if name in cache:
+                    continue
+                cache[name] = (graph.get_impact_analysis(repo_id, name, scope=scope)
+                               if scope is not None else graph.get_impact_analysis(repo_id, name))
+                time.sleep(0.001)  # let request threads in between symbols (GIL convoy)
+            _IMPACT_DONE.add(stamp)
+            log.info(f"priorities: impact for {len(symbols)} symbols of {repo_id} in {time.monotonic() - t0:.1f}s")
+        except Exception as exc:
+            log.warning(f"priorities: impact computation failed ({exc})")
+        finally:
+            _IMPACT_RUNNING.discard(stamp)
+
+    threading.Thread(target=_job, name=f"impact-{repo_id[:8]}", daemon=True).start()
+    return cache
+
 
 
 @app.get("/api/v1/findings/{repo_id}/predictions/explain")

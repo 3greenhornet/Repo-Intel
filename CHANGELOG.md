@@ -2,6 +2,38 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.11.0] — Watch ICE work, a map that lights up, plain words - 2026-12-07
+
+- **FIX-UI-RUN: "ICE at work".** "Let ICE investigate" / "Surprise me" on Home, Goals, every case and
+  Activity start one ICE run (`POST /api/v1/ice/x/autopilot/run`) and open a live step log: the case
+  and mechanism ICE chose and why, what else it considered, each RepoIntel mechanism it called (code
+  search, callers, impact, findings, goal checks) and each model call, then what changed and what it
+  learned. Followed by `run_id`, so the background loop's own steps are never mistaken for yours.
+  Closing the drawer leaves the run going; the bottom strip shows its latest step.
+- **Autonomy dial** on Activity (0 / 1 / 3 / 6 / 10, plain descriptions; 6+ asks first), set at
+  runtime through ICE's new `POST /autonomy` (until ICE restarts).
+- **FIX-UI-DISC: Discovery per repository.** Shows the ideas linked to the selected repository's case
+  (ICE `GET /mechanisms?case_id=`), with "Everything" as a switch, and a form that runs discovery for
+  one of the repo's goals or your own words, watched live.
+- **FIX-UI-MAP2:** pointing at a part lights its lines with a moving trail (accent = what it uses,
+  white = what uses it, amber = loops) and greys out the rest; large views draw each part's three
+  strongest links by default ("Show all connections"); "Wider picture" hides the side panel.
+- **FIX-UI-PRIO2:** Priorities never blocks: impact is computed once per index version in a
+  background thread; until then the answer is ranked by severity and marked `ranking: partial`.
+  Warm-up starts it for the most recently indexed repository.
+- **FIX-UI-GUIDE / wording:** every page ends with "Next" links; a six-stop first-visit tour; "?"
+  explains the current page. Home detail, Findings, Priorities, status messages and Discovery cards
+  rewritten in plain language (what it is, what to do next). Findings opens with what to fix first.
+  Case tabs with nothing in them are hidden. Second wording pass: every page now opens with a
+  one-sentence answer (Ask, Risk, Health, Lab, Goals, Discovery), and button and column labels say
+  what they do ("Update" instead of Re-sync, "Draft it", "Apply to my files", "How clear", "In the
+  code", "It is a false alarm"). The finding drawer says what each severity means. ICE evidence
+  types, action types and statuses are shown in plain words. Findings' quick filter offers the most
+  serious severity that actually exists, instead of a "critical" filter that would show nothing.
+- **FIX-UI-RISK:** the Risk ranking used the maximum of every prediction, so code-smell detectors
+  (`smell:god_file` ≈ 0.96 on any large file) put a file with a 9 % defect estimate first. The
+  ranking now uses the defect and technical-debt estimates only; smells are returned as `smells`.
+
 ## [1.10.0] — Workbench UI: understand first, then investigate - 2026-12-07
 
 Plan: `docs/UI_REDESIGN_PLAN.md` (workspace docs). Dark theme by default, no build step, no CDN.

@@ -5,14 +5,19 @@
 const SYS = { ri: null, ice: null, ready: null, at: 0, timer: null };
 const STATE_WORD = { working: "Working", slow: "Slow", busy: "Busy", down: "Not reachable", error: "Error", unknown: "Checking" };
 
+/** " while it is checking goals on “Hari_Core”", from the last activity poll; "" when unknown. */
+function iceDoing(prefix) {
+  const r = typeof ACT !== "undefined" ? ACT.data?.live?.running : null;
+  return r ? `${prefix}${mechNow(r.mechanism)} on “${r.title}”` : "";
+}
 function iceState(s) {
   if (!s) return { state: "unknown", why: "Not checked yet." };
   const ms = s.latency_ms != null ? `${(s.latency_ms / 1000).toFixed(s.latency_ms < 1000 ? 2 : 1)} s` : "";
   switch (s.state) {
-    case "working": return { state: "working", why: `Answered in ${ms}.` };
-    case "slow": return { state: "slow", why: `Answered, but slowly (${ms}). The machine may be busy; pages that need ICE will be slower.` };
-    case "busy": return { state: "busy", why: `Running, but did not answer within ${ms}. It is probably working hard (autopilot or a model load). Writes wait in the outbox.` };
-    case "down": return { state: "down", why: "Not running. Start it with Start-IntelIce.bat. Findings you send meanwhile wait in the outbox." };
+    case "working": return { state: "working", why: `Answering quickly (${ms}).` };
+    case "slow": return { state: "slow", why: `Answered in ${ms}, slower than usual${iceDoing(" while it is ")}. Pages that use ICE take a moment longer.` };
+    case "busy": return { state: "busy", why: `ICE is running but has not answered for ${ms}${iceDoing(": it is ") || " (usually loading a model or reading a lot of text)"}. Anything you save waits and is sent when it is free; nothing is lost.` };
+    case "down": return { state: "down", why: "ICE is not running. Double-click Start-IntelIce.bat in the workspace folder to start it. Anything you save meanwhile waits and is sent when it is back." };
     case "error": return { state: "error", why: `Answered with an error (${esc(s.failure || "")}).` };
     default: return s.connected ? { state: "working", why: "Connected." } : { state: "down", why: "Not reachable." };
   }
@@ -42,9 +47,9 @@ function sysRows() {
   ];
   if (rd) {
     rows.push({ name: "ICE database", what: "Postgres + pgvector (Docker container ice-pgvector)",
-      state: rd.db === "ok" ? "working" : "down", why: rd.db === "ok" ? "Connected." : "Not connected: ICE runs, but cases cannot be read or saved. Start Docker, then the ice-pgvector container." });
+      state: rd.db === "ok" ? "working" : "down", why: rd.db === "ok" ? "Connected." : "Not connected, so cases cannot be read or saved. Start Docker Desktop, then the ice-pgvector container." });
     rows.push({ name: "Language models", what: "providers ICE can call",
-      state: rd.llm === "ok" ? "working" : "slow", why: rd.llm === "ok" ? "At least one provider is configured." : "No provider answered; ICE falls back to rules and labels what it could not do." });
+      state: rd.llm === "ok" ? "working" : "slow", why: rd.llm === "ok" ? "At least one AI provider is set up." : "No AI provider answered. ICE keeps working with rules and marks anything it could not do." });
   }
   return rows;
 }

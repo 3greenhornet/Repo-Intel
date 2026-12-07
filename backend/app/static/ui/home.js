@@ -49,6 +49,7 @@ route("overview", async (view, params) => {
         <a class="btn" href="#/recommendations">What to fix first</a>
         <a class="btn" href="#/goals">Set goals with ICE</a>
       </div>
+      <div id="home-run" class="home-run"></div>
     </section>
     ${parts.length ? `<h2 class="section-title">The main parts</h2>
     <div class="parts">${parts.slice(0, 8).map((n) => `<button class="part" data-path="${esc(n.id)}">
@@ -59,9 +60,14 @@ route("overview", async (view, params) => {
   $("#home-hero").onclick = (e) => { const b = e.target.closest("[data-path]"); if (b) location.hash = `#/map?path=${encodeURIComponent(b.dataset.path)}`; };
   decorateTerms(view);
   store.set(LAST_VISIT_KEY, Date.now());
+  repoCase().then((k) => {
+    const el = $("#home-run");
+    if (!el || !k) return;
+    el.innerHTML = `<div class="home-run-text"><b>See ICE at work on ${esc(repo?.name || "this repository")}.</b> It picks the most useful next step on this repository's case and shows each step as it happens: what it chose and why, what it asked RepoIntel, and what changed.</div>${runButtonsHtml({ caseId: k.case_id })}`;
+  }).catch(() => {});
   await detailP;
   // The detailed overview had its own big title; the hero shows the name now.
-  detailEl.querySelector(".page-head h1")?.closest(".page-head")?.querySelector("h1")?.remove();
+  detailEl.querySelector(".page-head")?.remove();
 });
 
 /** Shown instead of a page when no repository has been indexed yet. */

@@ -495,7 +495,11 @@ class SQLiteDatabase:
         for f in out:
             f.setdefault("findings", 0)
             f.setdefault("critical_findings", 0)
-            f["risk"] = max(f["predictions"].values()) if f["predictions"] else 0.0
+            # FIX-UI-RISK: rank by the defect / technical-debt estimates only. Smell detectors
+            # ("smell:god_file" etc.) score ~0.96 on every large file and would swamp the ranking.
+            core = [v for k, v in f["predictions"].items() if k in ("defect", "td")]
+            f["risk"] = max(core) if core else 0.0
+            f["smells"] = sorted(k.split(":", 1)[1] for k in f["predictions"] if k.startswith("smell:"))
         out.sort(key=lambda f: (-f["risk"], -f["findings"], f["file_path"]))
         return out[:max(1, limit)]
 

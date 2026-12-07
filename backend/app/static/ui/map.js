@@ -3,7 +3,7 @@
    URL keeps the place (#/map?path=...), so a view can be shared as a link.
    Layout: layered, no library. Code that USES other code sits above the code it uses. */
 
-const MAP = { data: null, sel: null, path: "", list: false };
+const MAP = { data: null, sel: null, path: "", list: false, allEdges: false, wide: false };
 
 function mapSub(n) {
   return n.kind === "outside" ? "outside this view" : n.kind === "group" ? `${fmt(n.symbols)} functions & classes`
@@ -72,6 +72,22 @@ function mapLayout(nodes, edges, width) {
   return { pos, height: y };
 }
 
+function mapMajor(d, sameCycle) {
+  // Declutter: by default draw each part's three strongest links in and out, plus every loop.
+  // The rest appear when a part is focused, or with "Show all connections".
+  const major = new Set();
+  if (d.edges.length > 30) {
+    const top = (key) => {
+      const by = new Map();
+      d.edges.forEach((e, i) => { const k = e[key]; if (!by.has(k)) by.set(k, []); by.get(k).push(i); });
+      by.forEach((ix) => ix.sort((a, b) => (d.edges[b].calls + d.edges[b].imports) - (d.edges[a].calls + d.edges[a].imports)).slice(0, 3).forEach((i) => major.add(i)));
+    };
+    top("source"); top("target");
+    d.edges.forEach((e, i) => { if (sameCycle(e.source, e.target)) major.add(i); });
+  } else d.edges.forEach((e, i) => major.add(i));
+  return major;
+}
+
 function mapSvg(d) {
   // Drawn at 1:1 into the real canvas width, so text stays at its CSS size (never scaled down).
   const wrap = $("#map-canvas");
@@ -100,7 +116,8 @@ function mapSvg(d) {
   const H = bottom + (uses.length ? MAP_H + MAP_PAD : 0) + 6;
   const all = [...inner, ...outside].filter((n) => pos.has(n.id));
   const maxCount = Math.max(1, ...d.edges.map((e) => e.calls + e.imports));
-  const edgeSvg = d.edges.filter((e) => pos.has(e.source) && pos.has(e.target)).map((e) => {
+  const major = mapMajor(d, sameCycle);
+  const edgeSvg = d.edges.map((e, i) => [e, i]).filter(([e]) => pos.has(e.source) && pos.has(e.target)).map(([e, i]) => {
     const a = pos.get(e.source), b = pos.get(e.target);
     const down = b.y > a.y + 4;
     const x1 = a.cx, y1 = down ? a.y + a.h : a.y, x2 = b.cx, y2 = down ? b.y : b.y + b.h;
@@ -109,7 +126,7 @@ function mapSvg(d) {
       : `M${x1},${y1} C${x1},${y1 - dy} ${x2},${y2 + dy} ${x2},${y2}`;
     const n = e.calls + e.imports;
     const w = (1 + Math.log2(1 + (n / maxCount) * 15) * 0.7).toFixed(2);
-    const cls = `edge${e.calls ? "" : " imports"}${sameCycle(e.source, e.target) ? " cycle" : ""}`;
+    const cls = `edge${e.calls ? "" : " imports"}${sameCycle(e.source, e.target) ? " cycle" : ""}${major.has(i) ? "" : " minor"}`;
     return `<path class="${cls}" data-s="${esc(e.source)}" data-t="${esc(e.target)}" d="${path}" stroke-width="${w}" marker-end="url(#arrow)"><title>${esc(nameOf(e.source))} uses ${esc(nameOf(e.target))}: ${fmt(e.calls)} calls, ${fmt(e.imports)} imports</title></path>`;
   }).join("");
   function nameOf(id) { const n = all.find((x) => x.id === id); return n ? n.name : id; }
@@ -126,9 +143,9 @@ function mapSvg(d) {
     </g>`;
   }).join("");
   const lanes = `${usedBy.length ? `<text class="lane" x="${MAP_PAD}" y="${MAP_PAD + 6}">Uses this part (outside)</text>` : ""}${uses.length ? `<text class="lane" x="${MAP_PAD}" y="${bottom - 6}">Used by this part (outside)</text>` : ""}`;
-  return `<svg class="map-svg" id="map-svg" width="${width}" height="${Math.max(H, 240)}" viewBox="0 0 ${width} ${Math.max(H, 240)}" role="group" aria-label="Map of ${esc(d.path || "the repository")}">
+  return `<svg class="map-svg${MAP.allEdges ? " all-edges" : ""}" id="map-svg" width="${width}" height="${Math.max(H, 240)}" viewBox="0 0 ${width} ${Math.max(H, 240)}" role="group" aria-label="Map of ${esc(d.path || "the repository")}">
     <defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0,0 L8,4 L0,8 z" fill="var(--border-strong)"/></marker></defs>
-    ${lanes}${edgeSvg}${nodeSvg}</svg>`;
+    ${lanes}<g id="map-edges">${edgeSvg}</g><g id="map-trails"></g>${nodeSvg}</svg>`;
 }
 
 function mapListHtml(d) {
@@ -160,7 +177,8 @@ function mapSide(d) {
         <li><span class="mark">↓</span><span>Lines point from the code that <b>uses</b> to the code that <b>is used</b>. Solid = calls, dashed = ${term("import", "imports")}.</span></li>
         <li><span class="mark" style="color:var(--warning)">○</span><span>Amber means a ${term("dependency cycle", "dependency loop")}.</span></li>
         <li><span class="mark" style="color:var(--critical)">▲</span><span>Critical ${term("finding", "findings")} inside.</span></li>
-        <li><span class="mark">⏎</span><span>Click to see details, double-click (or Enter) to open.</span></li>
+        <li><span class="mark" style="color:var(--accent)">⋯</span><span>Point at a box and its lines light up: <b>blue light</b> flows to what it uses, <b>white light</b> comes in from what uses it. Everything else fades.</span></li>
+        <li><span class="mark">⏎</span><span>Click to keep that view and see details; double-click (or Enter) to open it.</span></li>
       </ul>
       ${hub ? `<div class="notice" style="margin-top:12px">A good place to start: <a href="#" data-pick="${esc(hub.id)}"><b>${esc(hub.name)}</b></a>, ${d.level === "file" ? "the function the others in this file call most" : "the part the others here use most"}.</div>` : ""}`);
   }
@@ -194,6 +212,7 @@ async function mapLoad(view, path) {
   if (!view.isConnected) return;  // the user already moved on; keep the newer page's state
   MAP.path = path;
   MAP.data = d;
+  MAP.hidden = d.edges.length - mapMajor(d, (a, b) => (d.cycles || []).some((c) => c.includes(a) && c.includes(b))).size;
   if (MAP.sel && ![...d.nodes, ...(d.outside || [])].some((n) => n.id === MAP.sel)) MAP.sel = null;
   const repo = currentRepo();
   const crumbs = [`<button data-go="">${esc(repo?.name || "repository")}</button>`,
@@ -205,10 +224,10 @@ async function mapLoad(view, path) {
       <div class="actions"><div class="seg" role="group" aria-label="View"><button aria-pressed="${!MAP.list}" data-view="map">Diagram</button><button aria-pressed="${MAP.list}" data-view="list">List</button></div></div></div>
     <nav class="crumbs" aria-label="Where you are">${crumbs.join('<span class="sep">/</span>')}${d.auto_descended?.length ? `<span class="subtle" style="margin-left:8px">(skipped folders with nothing else in them)</span>` : ""}</nav>
     ${d.level === "empty" ? empty("No code map for this repository", "It has no parsed code yet. Re-index it on the Repositories page.") : `
-    <div class="grid split">
+    <div class="grid split${MAP.wide ? " map-wide" : ""}">
       <div>
         <div class="map-wrap" id="map-canvas"><div id="map-draw">${MAP.list ? mapListHtml(d) : ""}</div>
-          <div class="map-help"><span>${fmt(d.nodes.length)} parts</span>${d.outside?.length ? `<span>${fmt(d.outside.length)} outside</span>` : ""}<span>${fmt(d.edges.length)} connections</span>${d.cycles?.length ? `<span>${fmt(d.cycles.length)} ${d.cycles.length === 1 ? "loop" : "loops"}</span>` : ""}<span style="margin-left:auto">Double-click to open · Esc to clear</span></div>
+          <div class="map-help"><span>${fmt(d.nodes.length)} parts</span>${d.outside?.length ? `<span>${fmt(d.outside.length)} outside</span>` : ""}<span>${fmt(d.edges.length)} connections${MAP.hidden && !MAP.allEdges ? ` (${fmt(d.edges.length - MAP.hidden)} drawn)` : ""}</span>${d.cycles?.length ? `<span>${fmt(d.cycles.length)} ${d.cycles.length === 1 ? "loop" : "loops"}</span>` : ""}${MAP.hidden ? `<button class="linkish" data-alledges>${MAP.allEdges ? "Show the main connections only" : `Show all ${fmt(d.edges.length)} connections`}</button>` : ""}<span style="margin-left:auto">Hover to follow the lines · double-click to open</span><button class="linkish" data-wide>${MAP.wide ? "Show the side panel" : "Wider picture"}</button></div>
         </div>
         ${(d.other || []).length ? `<details class="card disclosure" style="margin-top:12px"><summary>Docs and configuration here <span class="subtle" style="font-weight:400">(${d.other.length}, no code)</span></summary><div class="card-body"><div class="pill-row">${d.other.map((o) => `<span class="tag" title="${esc(o.id)}">${esc(o.name)}${o.kind === "folder" ? "/" : ""}</span>`).join("")}</div></div></details>` : ""}
       </div>
@@ -233,12 +252,27 @@ window.addEventListener("resize", () => {
 function mapFocus(id) {
   const svg = $("#map-svg");
   if (!svg) return;
-  if (!id) { svg.classList.remove("focus"); $$(".dim", svg).forEach((x) => x.classList.remove("dim")); return; }
+  const trails = svg.querySelector("#map-trails");
+  if (trails) trails.innerHTML = "";
+  if (!id) { svg.classList.remove("focus"); $$(".dim, .lit", svg).forEach((x) => x.classList.remove("dim", "lit")); return; }
   const near = new Set([id]);
   MAP.data.edges.forEach((e) => { if (e.source === id) near.add(e.target); if (e.target === id) near.add(e.source); });
   svg.classList.add("focus");
-  $$(".node", svg).forEach((g) => g.classList.toggle("dim", !near.has(g.dataset.id)));
-  $$(".edge", svg).forEach((p) => p.classList.toggle("dim", !(p.dataset.s === id || p.dataset.t === id)));
+  $$(".node", svg).forEach((g) => { g.classList.toggle("dim", !near.has(g.dataset.id)); g.classList.toggle("lit", g.dataset.id === id); });
+  // Light travels along each connected line in its direction: out of the focused part in the
+  // accent colour (what it uses), into it in a soft light (what uses it), amber on loops.
+  $$(".edge", svg).forEach((p) => {
+    const out = p.dataset.s === id, inn = p.dataset.t === id;
+    p.classList.toggle("dim", !(out || inn));
+    p.classList.toggle("lit", out || inn);
+    if ((out || inn) && trails) {
+      const t = p.cloneNode(false);
+      t.removeAttribute("marker-end");
+      t.setAttribute("class", `trail ${out ? "out" : "in"}${p.classList.contains("imports") ? " imports" : ""}${p.classList.contains("cycle") ? " cycle" : ""}`);
+      t.setAttribute("stroke-width", Math.max(1.6, +p.getAttribute("stroke-width") + 0.6));
+      trails.appendChild(t);
+    }
+  });
 }
 
 route("map", async (view, params) => {
@@ -267,6 +301,8 @@ route("map", async (view, params) => {
     view.onclick = (e) => {
       const crumb = e.target.closest("[data-go]");
       if (crumb) { go(crumb.dataset.go); return; }
+      if (e.target.closest("[data-alledges]")) { MAP.allEdges = !MAP.allEdges; mapLoad(view, MAP.path).then(wire); return; }
+      if (e.target.closest("[data-wide]")) { MAP.wide = !MAP.wide; mapLoad(view, MAP.path).then(wire); return; }
       const v = e.target.closest("[data-view]");
       if (v) { MAP.list = v.dataset.view === "list"; mapLoad(view, MAP.path).then(wire); return; }
       const o = e.target.closest("[data-open]");
@@ -292,8 +328,11 @@ route("map", async (view, params) => {
     };
     const svg = $("#map-svg");
     if (svg) {
-      svg.onmouseover = (e) => { const g = e.target.closest(".node"); if (g && !MAP.sel) mapFocus(g.dataset.id); };
-      svg.onmouseout = (e) => { if (!MAP.sel && !e.relatedTarget?.closest?.(".node")) mapFocus(null); };
+      // Hover previews a part's connections after a short pause (so sweeping the mouse across the
+      // picture does not flicker); leaving restores the selected part, or the whole picture.
+      let hoverT = 0;
+      svg.onmouseover = (e) => { const g = e.target.closest(".node"); if (!g) return; clearTimeout(hoverT); hoverT = setTimeout(() => mapFocus(g.dataset.id), 90); };
+      svg.onmouseout = (e) => { if (e.relatedTarget?.closest?.(".node")) return; clearTimeout(hoverT); hoverT = setTimeout(() => mapFocus(MAP.sel), 120); };
       if (MAP.sel) mapFocus(MAP.sel);
     }
   };

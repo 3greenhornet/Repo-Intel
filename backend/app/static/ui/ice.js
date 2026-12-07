@@ -7,6 +7,11 @@ const iceUp = () => !SYS.ice || ["working", "slow"].includes(SYS.ice.state);
 const txt = (x) => (x == null ? "" : typeof x === "string" ? x
   : x.statement || x.summary || x.needed_evidence || x.title || x.description || x.content || x.rationale || x.target || JSON.stringify(x));
 const ago = (ts) => (ts ? timeAgo(ts) : "");
+const EV_TYPE = { TOOL_RESULT: "from a tool", DOCUMENT_CLAIM: "from a paper", HUMAN_OBSERVATION: "from a person", LOG: "from a log", OBSERVATION: "observation",
+  MODEL_INFERENCE: "AI inference", CODE: "from the code", WEB: "from the web", AGENT_NOTE: "agent's note" };
+const ACT_STATUS = { PROPOSED: "waiting for you", APPROVED: "approved", EXECUTING: "running", COMPLETED: "done", FAILED: "failed", REJECTED: "rejected" };
+const ACT_TYPE = { SEARCH: "Search", REPO_INTEL: "Ask RepoIntel", INSPECT: "Read code", TEST_HYPOTHESIS: "Test an explanation", REVISIT_HYPOTHESIS: "Revisit an explanation",
+  WEB_SEARCH: "Search the web", LAB_PROPOSE: "Draft a fix in the Lab", ASK_HUMAN: "Ask you" };
 const CASE_TYPE = { debug: "Debugging an incident", research: "Research & improvement", explore: "Exploring" };
 const DECISION = { ACT: "Act", INVESTIGATE: "Investigate", ABSTAIN: "Abstain" };
 
@@ -32,7 +37,10 @@ route("goals", async (view) => {
         <label class="field">How clear is it? <span class="explain">(${term("clarity", "clarity")})</span><select id="adv-clarity"><option value="1">Exploring: I am not sure what I want yet</option><option value="2" selected>Taking shape: I know roughly</option><option value="3">Partly specified: I know most details</option><option value="4">Defined: it is measurable</option></select></label>
         <div><button class="btn primary">Get advice</button></div>
       </form><div id="adv-out" style="margin-top:12px"></div>`, { sub: "combines how clear the goal is with what the code already has" })}</div><div></div></div>` : ""}`;
-  if (state.repoId && iceUp()) renderGoals(true);
+  if (state.repoId && iceUp()) {
+    renderGoals(true);
+    repoCase().then((k) => { if (k && view.isConnected) view.querySelector(".page-head")?.insertAdjacentHTML("beforeend", `<div class="actions">${runButtonsHtml({ caseId: k.case_id, label: "Let ICE work on these goals" })}</div>`); });
+  }
   $("#adv-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
     $("#adv-out").innerHTML = skeleton(3);
@@ -97,12 +105,13 @@ route("case", async (view, params) => {
       <div class="desc">${esc(s.objective || "")}</div></div>
       <div class="actions" style="align-items:center">
         ${last ? `<span class="subtle" style="font-size:12.5px">${term("decision ladder", "Verdict")}</span><span class="ladder">${["ACT", "INVESTIGATE", "ABSTAIN"].map((d) => `<span class="${last.decision_type === d ? "on" : ""}">${DECISION[d]}</span>`).join("")}</span>` : ""}
+        ${runButtonsHtml({ caseId: id, label: "Work on this case" })}
       </div></div>
     ${s.leading_hypothesis ? `<section class="card"><div class="card-body" style="padding:14px 16px">
       <div class="kind">${term("leading hypothesis", "Leading explanation")} · score ${fmt(s.leading_hypothesis.confidence, 2)} <span class="explain">(a score, not a probability)</span></div>
       <p class="voice" style="margin:4px 0 0;font-size:16px">${esc(s.leading_hypothesis.statement)}</p>
       ${last ? `<div class="explain" style="margin-top:6px">Latest verdict ${esc(ago(last.created_at))}: ${esc(last.rationale)}</div>` : ""}</div></section>` : ""}
-    <div class="tabs" role="tablist">${CASE_TABS.map(([k, l]) => `<button role="tab" aria-selected="${k === tab}" data-tab="${k}">${l}${n[k] ? `<span class="n">${fmt(n[k])}</span>` : ""}</button>`).join("")}</div>
+    <div class="tabs" role="tablist">${CASE_TABS.filter(([k]) => k === "briefing" || k === tab || n[k] || !(k in n)).map(([k, l]) => `<button role="tab" aria-selected="${k === tab}" data-tab="${k}">${l}${n[k] ? `<span class="n">${fmt(n[k])}</span>` : ""}</button>`).join("")}</div>
     <div id="case-tab">${skeleton(6)}</div>`;
   view.onclick = async (e) => {
     if (e.target.closest("[data-back]")) { location.hash = "#/cases"; return; }
@@ -141,7 +150,7 @@ const CASE_RENDER = {
   async hypotheses(id) {
     const a = await ice(`/cases/${encodeURIComponent(id)}/ach`);
     const hs = (a.hypotheses || []).slice().sort((x, y) => (y.confidence || 0) - (x.confidence || 0));
-    if (!hs.length) return empty("No explanations yet", "ICE proposes hypotheses once there is evidence to explain.");
+    if (!hs.length) return empty("No explanations yet", "Once there is evidence, ICE proposes competing explanations for it and keeps score of which one the evidence supports.");
     const claims = (a.claims || []).filter((cl) => hs.some((h) => /[SCsc]/.test(a.matrix?.[cl.claim_id]?.[h.hypothesis_id] || "-")));
     const shown = claims.slice(0, 40);
     const sym = { S: "●", s: "○", C: "✕", c: "×", "-": "·" };
@@ -164,7 +173,7 @@ const CASE_RENDER = {
     const ev = await ice(`/cases/${encodeURIComponent(id)}/evidence?limit=100`);
     if (!ev.length) return empty("No evidence yet", "Evidence arrives from RepoIntel findings, web research, agents' notes and the autopilot's searches.");
     return `<section class="card"><div class="card-body flush"><ul class="list">${ev.map((e) => `<li>
-      <span class="badge" style="min-width:92px;justify-content:center">${esc(String(e.evidence_type || "").replace(/_/g, " ").toLowerCase())}</span>
+      <span class="badge" style="min-width:92px;justify-content:center">${esc(EV_TYPE[e.evidence_type] || String(e.evidence_type || "").replace(/_/g, " ").toLowerCase())}</span>
       <div class="grow">${clamp(`<span style="white-space:pre-wrap">${esc(e.content || "")}</span>`, 3)}
       <div class="meta">${esc(ago(e.created_at || e.observed_at))}${e.status && e.status !== "ACTIVE" ? ` · ${esc(e.status.toLowerCase())}` : ""}${e.credibility != null ? ` · credibility ${fmt(e.credibility, 2)}` : ""} · <span class="mono">${esc(e.evidence_id)}</span></div></div></li>`).join("")}</ul></div></section>`;
   },
@@ -182,15 +191,15 @@ const CASE_RENDER = {
     if (!acts.length) return empty("No proposed steps", "When ICE wants to search code or the web, or test an explanation, the step appears here for you to approve, unless the autonomy level lets it run on its own.");
     const order = { PROPOSED: 0, APPROVED: 1, EXECUTING: 2, COMPLETED: 3, FAILED: 4, REJECTED: 5 };
     return `<section class="card"><div class="card-body flush"><ul class="list">${acts.sort((a, b) => (order[a.status] ?? 9) - (order[b.status] ?? 9)).map((a) => `<li>
-      <span class="badge" style="min-width:86px;justify-content:center">${esc(String(a.status).toLowerCase())}</span>
-      <div class="grow"><div><b>${esc(String(a.action_type).toLowerCase().replace(/_/g, " "))}</b>: ${esc(a.target || "")}</div>
+      <span class="badge" style="min-width:86px;justify-content:center">${esc(ACT_STATUS[a.status] || String(a.status).toLowerCase())}</span>
+      <div class="grow"><div><b>${esc(ACT_TYPE[a.action_type] || String(a.action_type).toLowerCase().replace(/_/g, " "))}</b>: ${esc(a.target || "")}</div>
         <div class="meta">${a.rationale ? `<span class="voice">${esc(a.rationale)}</span> · ` : ""}${esc(ago(a.created_at))}${a.score != null ? ` · score ${fmt(a.score, 2)}` : ""}</div></div>
       <div class="pill-row">${a.status === "PROPOSED" ? `<button class="btn sm primary" data-act="approve" data-id="${esc(a.action_id)}">Approve</button><button class="btn sm" data-act="reject" data-id="${esc(a.action_id)}">Reject</button>` : ""}
         ${a.status === "APPROVED" ? `<button class="btn sm primary" data-act="execute" data-id="${esc(a.action_id)}">Run now</button>` : ""}</div></li>`).join("")}</ul></div></section>`;
   },
   async decisions(id) {
     const d = await ice(`/cases/${encodeURIComponent(id)}/decisions`);
-    if (!d.length) return empty("No decisions yet");
+    if (!d.length) return empty("No verdict yet", "After each investigation cycle ICE says whether to act, keep investigating, or wait for more evidence. Those verdicts appear here, with the reason.");
     return `<section class="card"><div class="card-body flush"><ul class="tl">${d.map((x) => `<li><span class="when">${esc(ago(x.created_at))}</span><div class="what"><b>${esc(DECISION[x.decision_type] || x.decision_type)}</b> <span class="voice">${esc(x.rationale)}</span></div></li>`).join("")}</ul></div></section>`;
   },
   async timeline(id) {
@@ -222,31 +231,65 @@ async function actOnAction(btn, caseId) {
 
 // ------------------------------------------------------------------ Discovery
 route("discovery", async (view) => {
+  const repo = currentRepo();
   view.innerHTML = `<div class="page-head"><div><h1>Discovery</h1>
-    <div class="desc">Ideas borrowed from other fields. ICE restates a problem without jargon, looks for the same pattern in other disciplines, and keeps each find as a ${term("mechanism card", "mechanism card")} with its source. Your verdict trains which fields it searches next.</div></div></div>
+    <p class="answer-line" id="disc-answer"></p>
+    <div class="desc">Ideas borrowed from other fields. ICE restates a problem without jargon, finds fields that solve the same kind of problem, and keeps each idea as a ${term("mechanism card", "mechanism card")} that cites its paper. Your verdict (reuse, adapt, reject) teaches it which fields to search next.</div></div></div>
     <div id="disc-body">${iceUp() ? skeleton(5) : iceDownHtml("Mechanism cards")}</div>`;
   if (!iceUp()) return;
-  let ms;
-  try { ms = await ice("/mechanisms"); } catch (e) { $("#disc-body").innerHTML = errorBox(e); return; }
+  const showAll = new URLSearchParams(location.hash.split("?")[1] || "").get("all") === "1";
+  const kase = await repoCase();
+  let ms, all, goals = [];
+  try {
+    [all, ms, goals] = await Promise.all([ice("/mechanisms"), kase ? ice(`/mechanisms?case_id=${encodeURIComponent(kase.case_id)}`) : Promise.resolve([]),
+      kase ? ice(`/cases/${encodeURIComponent(kase.case_id)}/goals`).catch(() => []) : Promise.resolve([])]);
+  } catch (e) { $("#disc-body").innerHTML = errorBox(e); return; }
+  const list = showAll ? all : ms;
   const status = (m) => m.decision || m.experiment_status || "pending";
-  $("#disc-body").innerHTML = ms.length ? `<div class="grid cols-2 cards-even">${ms.slice(0, 40).map((m) => `<section class="card"><div class="card-body" style="padding:16px">
+  const fields = [...new Set(list.map((m) => String(m.original_domain || "").replace(/^Your /, "your ")).filter(Boolean))];
+  $("#disc-answer").textContent = showAll ? `${all.length} ideas across every repository, from ${fields.length} fields.`
+    : !kase ? `${repo?.name || "This repository"} has no ICE case yet, so no ideas are linked to it.`
+    : ms.length ? `${ms.length} ${ms.length === 1 ? "idea" : "ideas"} found for ${repo.name}, from ${fields.slice(0, 3).join(", ")}${fields.length > 3 ? ` and ${fields.length - 3} more fields` : ""}.`
+    : `No ideas found for ${repo.name} yet.`;
+  const open = goals.filter((g) => !["satisfied", "abandoned", "superseded"].includes(g.status));
+  const ask = kase ? card(`Find ideas for ${repo.name}`, `
+      <form id="disc-form" style="display:grid;gap:8px">
+        <label class="field">What problem should ICE look for ideas on?
+          ${open.length ? `<select id="disc-goal"><option value="">Write your own below…</option>${open.map((g) => `<option value="${esc(g.statement)}">${esc(g.statement.slice(0, 110))}</option>`).join("")}</select>` : ""}
+          <textarea id="disc-problem" rows="2" minlength="8" placeholder="e.g. answers get slower as more evidence piles up"></textarea></label>
+        <div class="toolbar" style="margin:0"><button class="btn primary">Look in other fields</button><span class="explain">takes 1 to 2 minutes; you can watch each step</span></div>
+      </form>`, { sub: "searches papers, then GitHub, then this repository's own code" }) : "";
+  $("#disc-body").innerHTML = `
+    <div class="toolbar" style="margin:0 0 12px"><div class="seg" role="group" aria-label="Which ideas"><button aria-pressed="${!showAll}" data-all="0">For ${esc(repo?.name || "this repository")} (${fmt(ms.length)})</button><button aria-pressed="${showAll}" data-all="1">Everything (${fmt(all.length)})</button></div></div>
+    ${!showAll ? ask : ""}
+    ${list.length ? `<div class="grid cols-2 cards-even" style="margin-top:12px">${list.slice(0, 60).map((m) => `<section class="card"><div class="card-body" style="padding:16px">
       <div class="kind">${esc(m.original_domain || "")}</div>
       <h2 style="font-family:var(--display);font-weight:400;font-size:17px;margin:4px 0 6px">${esc(m.name)}</h2>
-      ${m.original_problem ? `<div class="subtle" style="font-size:12.5px">originally for: ${esc(m.original_problem)}</div>` : ""}
+      ${m.original_problem ? `<div class="subtle" style="font-size:12.5px">Originally solved: ${esc(m.original_problem)}</div>` : ""}
       ${m.borrowed_principle ? `<p style="margin:10px 0 4px">${esc(m.borrowed_principle)}</p>` : ""}
-      ${m.inverted_use ? `<p class="aside" style="margin:6px 0"><span class="lead">Use it here:</span> ${esc(m.inverted_use)}</p>` : ""}
-      ${(m.adaptations || []).length ? `<div class="explain">Caveats: ${m.adaptations.map(esc).join("; ")}</div>` : ""}
+      ${m.inverted_use ? `<p class="aside" style="margin:6px 0"><span class="lead">Use it here:</span> ${esc(String(m.inverted_use).replace(/^Proposed adaptation:\s*/i, ""))}</p>` : ""}
+      ${(m.adaptations || []).length ? `<div class="explain">Watch out: ${m.adaptations.map(esc).join("; ")}</div>` : ""}
       <div class="toolbar" style="margin:12px 0 0">
-        ${m.source_ref ? `<a class="btn sm" href="${esc(String(m.source_ref).replace(/\*+$/, ""))}" target="_blank" rel="noopener noreferrer">Source</a>` : ""}
-        <span class="grow"></span><span class="subtle" style="font-size:12px">${esc(status(m))}</span>
-        ${["reuse", "adapt", "reject"].map((d) => `<button class="btn sm${d === "reuse" ? " primary" : ""}" data-decide="${d}" data-id="${esc(m.mechanism_id)}">${d[0].toUpperCase() + d.slice(1)}</button>`).join("")}
+        ${m.source_ref ? `<a class="btn sm" href="${esc(String(m.source_ref).replace(/\*+$/, ""))}" target="_blank" rel="noopener noreferrer">Read the source</a>` : ""}
+        <span class="grow"></span><span class="subtle" style="font-size:12px">${esc(status(m) === "pending" ? "not judged yet" : status(m))}</span>
+        ${["reuse", "adapt", "reject"].map((d) => `<button class="btn sm${status(m) === d ? " primary" : ""}" data-decide="${d}" data-id="${esc(m.mechanism_id)}">${d[0].toUpperCase() + d.slice(1)}</button>`).join("")}
       </div></div></section>`).join("")}</div>`
-    : empty("No mechanism cards yet", "Discovery runs when a goal stops improving, or an agent asks for it (ice_discover).");
+    : showAll ? empty("No mechanism cards yet", "Run a discovery above.") : `<p class="muted" style="margin-top:12px">When a goal stops improving, ICE looks in other fields by itself. You can also ask it now with the form above.</p>`}`;
+  decorateTerms(view);
+  $("#disc-goal")?.addEventListener("change", (e) => { if (e.target.value) $("#disc-problem").value = e.target.value; });
+  $("#disc-form")?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const problem = $("#disc-problem").value.trim();
+    if (problem.length < 8) { toast("Describe the problem in a few more words.", true); return; }
+    startIceRun({ discover_problem: problem, case_ids: [kase.case_id], repo: repo?.name });
+  });
   view.onclick = async (e) => {
+    const a = e.target.closest("[data-all]");
+    if (a) { location.hash = a.dataset.all === "1" ? "#/discovery?all=1" : "#/discovery"; return; }
     const b = e.target.closest("[data-decide]");
     if (!b) return;
     b.disabled = true;
-    try { await ice(`/discovery/mechanisms/${encodeURIComponent(b.dataset.id)}/decision`, { method: "POST", body: { decision: b.dataset.decide, note: "from the dashboard" } }); toast(`Marked ${b.dataset.decide}; ICE will weigh this field accordingly`); render(); }
+    try { await ice(`/discovery/mechanisms/${encodeURIComponent(b.dataset.id)}/decision`, { method: "POST", body: { decision: b.dataset.decide, note: "from the dashboard" } }); toast(`Marked “${b.dataset.decide}”: ICE will search that field ${b.dataset.decide === "reject" ? "less" : "more"} often`); render(); }
     catch (err) { toast(err.message, true); b.disabled = false; }
   };
 });

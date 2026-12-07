@@ -146,3 +146,51 @@ def test_proxy_refuses_before_network_and_does_not_queue(tmp_path):
     assert not calls
     assert asyncio.run(c.aproxy("POST", "/autopilot/step"))[0] is None
     assert c.outbox.approx_size() == 0                        # a refused live write is never queued
+
+
+def test_impact_job_never_blocks_and_runs_once():
+    import threading
+    import time as _t
+
+    import app.main as m
+
+    gate = threading.Event()
+    calls = []
+
+    class G:
+        def get_impact_analysis(self, repo_id, name):
+            gate.wait(5)
+            calls.append(name)
+            return [{"node_id": f"caller-of-{name}"}]
+
+    stamp = ("rX", "t1", "c1")
+    t0 = _t.monotonic()
+    cache = m._start_impact_job(G(), "rX", stamp, ["a", "b"])
+    again = m._start_impact_job(G(), "rX", stamp, ["a", "b"])   # second caller: same job, no new thread
+    assert _t.monotonic() - t0 < 0.5 and cache is again and stamp not in m._IMPACT_DONE
+    gate.set()
+    for _ in range(100):
+        if stamp in m._IMPACT_DONE:
+            break
+        _t.sleep(0.05)
+    assert stamp in m._IMPACT_DONE and sorted(calls) == ["a", "b"] and cache["a"][0]["node_id"] == "caller-of-a"
+
+
+def test_risk_ranking_ignores_smell_scores(tmp_path):
+    """FIX-UI-RISK: a 0.96 'god file' smell must not outrank a file with a 0.9 defect estimate."""
+    from app.db.sqlite_store import SQLiteDatabase
+    from app.models.finding import QualityPrediction
+
+    from app.models.repository import RepositorySnapshot
+
+    db = SQLiteDatabase(tmp_path / "r.db")
+    db.upsert_repository(RepositorySnapshot(
+        repo_id="r1", repo_url=str(tmp_path), branch="main", commit_hash="abc", files=[], commits=[],
+        issues=[], pull_requests=[], documentation=[]), {}, status="ready")
+    db.store_quality_predictions("r1", [
+        QualityPrediction("big.py", None, 0.09, "god_file", 0.96, 0.33, False),
+        QualityPrediction("buggy.py", None, 0.90, None, 0.0, 0.25, False),
+    ])
+    files = db.risk_overview("r1", 10)
+    assert [f["file_path"] for f in files] == ["buggy.py", "big.py"]
+    assert files[0]["risk"] == 0.9 and files[1]["smells"] == ["god_file"]
