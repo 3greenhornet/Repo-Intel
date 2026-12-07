@@ -192,6 +192,9 @@ class Investigator:
                     seen_ids.add(eid)
 
         citations = extract_citations(final_report or "", all_evidence)
+        read_cites = cited_reads(final_report or "", scratchpad)
+        known = {(c.source_file, c.line_start) for c in citations}
+        citations += [c for c in read_cites if (c.source_file, c.line_start) not in known]
 
         return {
             "goal": goal,
@@ -203,7 +206,7 @@ class Investigator:
             "trace_path": str(trace_path),
             "trace": scratchpad,
             "citations": [c.__dict__ for c in citations],
-            "evidence_count": len(all_evidence),
+            "evidence_count": len(all_evidence) + len(read_cites),
         }
 
     def _safe_invoke(self, prompt: str, system: str) -> str:
@@ -303,3 +306,41 @@ class Investigator:
                 f"[{s['action']}] {json.dumps(s['observation'], default=str)[:400]}"
                 for s in scratchpad
             )
+
+
+_REF = re.compile(r"([\w./\-]+\.[A-Za-z0-9]{1,8}):(\d+)(?:-(\d+))?")
+
+
+def cited_reads(report: str, scratchpad: list[dict]):
+    """FIX-ASK-CITE: "path:line" references in the report that point at lines the agent actually read
+    (read_file_lines windows, search_exact matches) become citations with the real text. Before this,
+    such answers showed "0 evidence" while quoting files. References to lines never read stay uncited."""
+    from app.models.query import Citation
+
+    seen: dict[str, dict[int, str]] = {}
+    for entry in scratchpad:
+        obs = entry.get("observation") or {}
+        if not isinstance(obs, dict):
+            continue
+        if obs.get("file") and isinstance(obs.get("lines"), list):
+            d = seen.setdefault(str(obs["file"]).replace("\\", "/"), {})
+            for ln in obs["lines"]:
+                if isinstance(ln, dict) and isinstance(ln.get("line"), int):
+                    d[ln["line"]] = str(ln.get("text", ""))
+        for m in obs.get("matches") or []:
+            if isinstance(m, dict) and m.get("file") and isinstance(m.get("line"), int):
+                seen.setdefault(str(m["file"]).replace("\\", "/"), {})[m["line"]] = str(m.get("text", ""))
+    out, done = [], set()
+    for m in _REF.finditer(report):
+        path = m.group(1).replace("\\", "/").removeprefix("./")
+        start = int(m.group(2))
+        end = int(m.group(3) or start)
+        lines = next((v for k, v in seen.items() if k == path or k.endswith("/" + path)), None)
+        if not lines or start not in lines or (path, start) in done:
+            continue
+        done.add((path, start))
+        file = next(k for k, v in seen.items() if v is lines)
+        snippet = "\n".join(lines[i] for i in range(start, min(end, start + 20) + 1) if i in lines)
+        out.append(Citation(evidence_id=f"read:{file}:{start}", source_file=file, line_start=start,
+                            line_end=max(start, end), snippet=snippet[:1200], chunk_type="read"))
+    return out

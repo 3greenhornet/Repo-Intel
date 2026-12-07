@@ -2,6 +2,24 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.12.0] — Learn as you go - 2026-12-07
+
+- **FIX-UI-LEARN: explain anything at your level.** "Explain this" on findings, Discovery ideas,
+  cases (and their leading explanation) and Ask answers; or select any text on a page or panel and
+  press the "Explain" pill. Three levels (new to coding / some experience / expert), remembered.
+  Each explanation gives: the short answer, **the basics you need first** (each one clickable and
+  explained the same way, with "Back to …"), why it matters here, **when it is fine to leave it**
+  (judged from the file path and code: one-off script, test, dev tool vs production), what to do,
+  and follow-up questions that open Ask. `POST /api/v1/explain` (`app/core/learn/explain.py`): one
+  model call with ±8 lines of code around a finding; secret files (`.env*`, keys, `*.db`, …) are
+  never sent; cached per (level, item); without a model it says so and shows Glossary words instead.
+- **"Ask about this"** carries the item (title, file:line) into Ask as an attached "About" chip,
+  sent as context with the question, so nothing is copy-pasted.
+- **FIX-ASK-CITE:** "Dig deeper" counted only search-index hits as evidence, so a report that
+  cited lines the agent had read (`read_file_lines`, `search_exact`) showed "0 evidence · No sources
+  cited". `file:line` references to lines the agent actually read now become citations with the real
+  text; references to lines it never read stay uncited.
+
 ## [1.11.0] — Watch ICE work, a map that lights up, plain words - 2026-12-07
 
 - **FIX-UI-RUN: "ICE at work".** "Let ICE investigate" / "Surprise me" on Home, Goals, every case and

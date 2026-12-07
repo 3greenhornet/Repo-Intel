@@ -1283,6 +1283,41 @@ def get_file_content(
     }
 
 
+class ExplainRequest(BaseModel):
+    kind: str = Field("text", max_length=20)
+    title: str = Field("", max_length=500)
+    text: str = Field("", max_length=4000)
+    rule: str = Field("", max_length=200)
+    file_path: str = Field("", max_length=500)
+    line: int | None = None
+    context: str = Field("", max_length=300)
+    level: str = Field("new", max_length=10)
+    repo_id: str | None = Field(None, max_length=200)
+
+
+@app.post("/api/v1/explain")
+async def explain_item(req: ExplainRequest):
+    """FIX-UI-LEARN: explain a finding, idea, case item or phrase at the reader's level
+    (new / some / expert), with the basics they need first. Secret files are never sent to a model."""
+    from app.core.learn.explain import explain, is_secret_path
+
+    if not (req.title.strip() or req.text.strip()):
+        raise HTTPException(status_code=400, detail="Nothing to explain")
+    item = req.model_dump()
+    code = ""
+    if req.repo_id and req.file_path and req.line and not is_secret_path(req.file_path):
+        try:
+            d = await asyncio.to_thread(get_file_content, req.repo_id, req.file_path,
+                                        max(1, req.line), req.line, None, None, 8)
+            code = "\n".join(f"{ln['n']:>5}  {ln['text']}" for ln in d.get("lines", []))
+        except HTTPException:
+            code = ""
+    _, phase2 = get_pipelines()
+    return await asyncio.to_thread(
+        explain, item, req.level,
+        lambda prompt, system: phase2.llm.invoke(prompt, system_prompt=system, max_tokens=900), code)
+
+
 # --------------------------------------------------------------------- ICE cognitive bridge
 class ICEAdviseRequest(BaseModel):
     statement: str

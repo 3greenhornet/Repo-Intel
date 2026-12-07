@@ -106,10 +106,12 @@ route("case", async (view, params) => {
       <div class="actions" style="align-items:center">
         ${last ? `<span class="subtle" style="font-size:12.5px">${term("decision ladder", "Verdict")}</span><span class="ladder">${["ACT", "INVESTIGATE", "ABSTAIN"].map((d) => `<span class="${last.decision_type === d ? "on" : ""}">${DECISION[d]}</span>`).join("")}</span>` : ""}
         ${runButtonsHtml({ caseId: id, label: "Work on this case" })}
+        ${explainButton({ kind: "case", title: s.title, text: [s.objective, s.leading_hypothesis && `Leading explanation so far: ${s.leading_hypothesis.statement}`].filter(Boolean).join(" ").slice(0, 3500) }, "Explain this case")}
       </div></div>
     ${s.leading_hypothesis ? `<section class="card"><div class="card-body" style="padding:14px 16px">
       <div class="kind">${term("leading hypothesis", "Leading explanation")} · score ${fmt(s.leading_hypothesis.confidence, 2)} <span class="explain">(a score, not a probability)</span></div>
       <p class="voice" style="margin:4px 0 0;font-size:16px">${esc(s.leading_hypothesis.statement)}</p>
+      <div class="toolbar" style="margin:8px 0 0">${explainButton({ kind: "case", title: s.leading_hypothesis.statement, text: `The leading explanation in the ICE case “${s.title}”.` }, "What does this mean?", "btn sm")}${askAboutButton({ title: s.leading_hypothesis.statement, text: `Leading explanation in the case “${s.title}”` }, "Check it against the code", "btn sm")}</div>
       ${last ? `<div class="explain" style="margin-top:6px">Latest verdict ${esc(ago(last.created_at))}: ${esc(last.rationale)}</div>` : ""}</div></section>` : ""}
     <div class="tabs" role="tablist">${CASE_TABS.filter(([k]) => k === "briefing" || k === tab || n[k] || !(k in n)).map(([k, l]) => `<button role="tab" aria-selected="${k === tab}" data-tab="${k}">${l}${n[k] ? `<span class="n">${fmt(n[k])}</span>` : ""}</button>`).join("")}</div>
     <div id="case-tab">${skeleton(6)}</div>`;
@@ -270,6 +272,8 @@ route("discovery", async (view) => {
       ${m.inverted_use ? `<p class="aside" style="margin:6px 0"><span class="lead">Use it here:</span> ${esc(String(m.inverted_use).replace(/^Proposed adaptation:\s*/i, ""))}</p>` : ""}
       ${(m.adaptations || []).length ? `<div class="explain">Watch out: ${m.adaptations.map(esc).join("; ")}</div>` : ""}
       <div class="toolbar" style="margin:12px 0 0">
+        ${explainButton({ kind: "idea", title: m.name, text: [m.original_domain && `From ${m.original_domain}.`, m.original_problem && `Originally solved: ${m.original_problem}.`, m.borrowed_principle, m.inverted_use && `Proposed use here: ${m.inverted_use}`].filter(Boolean).join(" ").slice(0, 3500) }, "Explain", "btn sm")}
+        ${askAboutButton({ title: `the idea “${m.name}”`, text: String(m.inverted_use || m.borrowed_principle || "").slice(0, 380) }, "Ask how it fits", "btn sm")}
         ${m.source_ref ? `<a class="btn sm" href="${esc(String(m.source_ref).replace(/\*+$/, ""))}" target="_blank" rel="noopener noreferrer">Read the source</a>` : ""}
         <span class="grow"></span><span class="subtle" style="font-size:12px">${esc(status(m) === "pending" ? "not judged yet" : status(m))}</span>
         ${["reuse", "adapt", "reject"].map((d) => `<button class="btn sm${status(m) === d ? " primary" : ""}" data-decide="${d}" data-id="${esc(m.mechanism_id)}">${d[0].toUpperCase() + d.slice(1)}</button>`).join("")}

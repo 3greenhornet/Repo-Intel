@@ -368,7 +368,8 @@ function findingDrawer(f) {
     </dl>
     <div id="fd-code">${skeleton(3)}</div>
     <div class="toolbar">
-      <button class="btn primary" id="fd-ask">Ask about this finding</button>
+      ${explainButton({ kind: "finding", title: f.message || f.rule_id, rule: f.rule_id, file_path: f.file_path, line: f.line_start, text: `${typeLabel(f.finding_type)}, severity ${f.severity}` }, "Explain this", "btn primary")}
+      <button class="btn" id="fd-ask">Ask about it</button>
       <button class="btn" id="fd-ice" title="Adds it to this repository's ICE case as evidence, so ICE can weigh it">Give it to ICE</button>
       <button class="btn" id="fd-lab" title="The Lab drafts a fix in a sandbox copy; nothing changes until you press Apply">Draft a fix</button>
     </div>
@@ -395,8 +396,8 @@ function findingDrawer(f) {
   });
   codeBlock(f.file_path, f.line_start, f.line_end || f.line_start).then((h) => { const el = $("#fd-code"); if (el) el.innerHTML = h; });
   $("#fd-ask").onclick = () => {
-    state.ask.prefill = `Explain the finding "${f.rule_id}" in ${loc}: why is it a problem, what code depends on it, and how should it be fixed?`;
-    location.hash = "#/ask";
+    askAbout({ title: `${f.message || f.rule_id} (${f.rule_id})`, text: `Finding at ${loc}`, file_path: f.file_path, line: f.line_start },
+      "Why is this a problem here, what code depends on it, and how should it be fixed?");
   };
   $("#fd-lab").onclick = () => {
     state.labPrefill = {
@@ -543,6 +544,7 @@ route("ask", async (view) => {
     <section class="card">
       <div class="ask-box">
         <label for="q" class="sr-only">Question</label>
+        ${state.ask.about ? `<div class="ask-about"><span class="kind">About</span> <span>${esc(state.ask.about.title)}</span>${state.ask.about.file_path ? ` <span class="mono subtle">${esc(state.ask.about.file_path)}${state.ask.about.line ? `:${state.ask.about.line}` : ""}</span>` : ""}<button class="btn sm ghost" id="q-about-x" title="Ask without this attached">Remove</button></div>` : ""}
         <textarea id="q" placeholder="e.g. Who calls validate_credentials, and what breaks if it changes?" maxlength="1000"></textarea>
         <div class="ask-row">
           <div class="seg" role="group" aria-label="Mode">
@@ -562,6 +564,8 @@ route("ask", async (view) => {
   if (state.ask.prefill) { ta.value = state.ask.prefill; state.ask.prefill = null; }
   else if (state.ask.last) renderAnswer(state.ask.last);
   ta.focus();
+  $("#q-about-x") && ($("#q-about-x").onclick = () => { state.ask.about = null; render(); });
+  if (state.ask.about && !ta.value) ta.placeholder = "What do you want to know about it?";
   $$("[data-mode]").forEach((b) => b.onclick = () => {
     state.ask.mode = b.dataset.mode;
     $$("[data-mode]").forEach((x) => x.setAttribute("aria-pressed", String(x === b)));
@@ -573,14 +577,17 @@ route("ask", async (view) => {
 
 let askAbort = null;
 async function runAsk() {
-  const ta = $("#q"); const question = ta?.value.trim();
-  if (!question || state.ask.running) return;
+  const ta = $("#q"); const typed = ta?.value.trim();
+  if (!typed || state.ask.running) return;
+  // FIX-UI-LEARN: an item carried over with "Ask about this" goes along as context.
+  const ab = state.ask.about;
+  const question = ab ? `${typed}\n\nThis is about: ${ab.title}${ab.file_path ? ` (${ab.file_path}${ab.line ? `:${ab.line}` : ""})` : ""}${ab.text ? `. ${ab.text}` : ""}`.slice(0, 1000) : typed;
   state.ask.running = true;
   $("#q-run").disabled = true;
   $("#q-cancel").hidden = false;
   askAbort = new AbortController();
   $("#q-cancel").onclick = () => askAbort?.abort();
-  const result = { question, mode: state.ask.mode, answer: "", citations: [], contradictions: [], stages: {}, started: Date.now() };
+  const result = { question: typed, mode: state.ask.mode, answer: "", citations: [], contradictions: [], stages: {}, started: Date.now() };
   state.ask.last = result;
   renderAnswer(result, true);
   try {
@@ -656,7 +663,7 @@ function renderAnswer(r, live = false) {
     <div class="grid split" style="margin-top:16px">
       <section class="card">
         <div class="card-head"><h2>Answer</h2><span class="sub">${esc(r.question)}</span>
-          <div class="right">${!live && r.answer ? `<button class="btn sm ghost" data-copy="${esc(r.answer)}">Copy</button>` : ""}</div></div>
+          <div class="right">${!live && r.answer ? `${explainButton({ kind: "answer", title: r.question, text: r.answer.slice(0, 3500) }, "Explain it more simply", "btn sm")}<button class="btn sm ghost" data-copy="${esc(r.answer)}">Copy</button>` : ""}</div></div>
         ${stages}
         ${r.error ? `<div style="padding:0 16px 16px">${errorBox(r.error)}</div>` : ""}
         <div class="answer">${r.answer ? markdown(r.answer) : (live ? `<p class="subtle">Working…</p>` : (r.error ? "" : `<p class="subtle">No answer was produced.</p>`))}${live && r.answer ? `<span class="caret"></span>` : ""}</div>

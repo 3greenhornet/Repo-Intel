@@ -678,3 +678,16 @@ h1 { font-family: var(--display); font-weight: 400; font-size: 25px; letter-spac
 #nav a.tour-here { outline: 1px solid var(--accent); outline-offset: -1px; }
 .brand-sub { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .drawer.open ~ #guide-card { display: none; }
+
+/* FIX-UI-LEARN: explain at your level, select-to-explain, Ask context */
+.sel-explain { position: fixed; z-index: 60; padding: 5px 10px; border-radius: 999px; border: 1px solid var(--accent, #4c8dff);
+  background: var(--surface-2, #1b2230); color: var(--text, #e6e9ef); font: inherit; font-size: 12.5px; cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0,0,0,.35); max-width: 240px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sel-explain:hover, .sel-explain:focus-visible { background: var(--accent, #4c8dff); color: #fff; }
+.learn-basics { list-style: none; padding: 0; margin: 6px 0 14px; display: grid; gap: 8px; }
+.learn-basics li { padding: 8px 10px; border-radius: 8px; background: var(--surface-2, rgba(255,255,255,.03)); line-height: 1.5; }
+.learn-steps { margin: 6px 0 14px 18px; display: grid; gap: 4px; }
+#drawer-body h3 { margin: 16px 0 6px; }
+.ask-about { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; padding: 8px 10px;
+  border-radius: 8px; border: 1px dashed var(--border, #2a3140); font-size: 13.5px; }
+.ask-about .btn { margin-left: auto; }
