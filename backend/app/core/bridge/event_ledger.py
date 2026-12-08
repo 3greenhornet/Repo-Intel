@@ -82,6 +82,19 @@ def _conn(db_path) -> sqlite3.Connection:
     return conn
 
 
+def close_connections() -> None:
+    """Close this thread's cached SQLite connection (important on Windows temp cleanup)."""
+    conn = getattr(_local, "event_ledger_conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn_ledger = None
+        _local.event_ledger_conn = None
+        _local.event_ledger_path = None
+
+
 def _ensure_schema(db_path) -> None:
     key = str(db_path)
     if key in _ensured_paths:

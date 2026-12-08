@@ -179,6 +179,19 @@ RepoIntel talks to ICE through one client, `backend/app/core/bridge/ice_client.p
 ICE reads RepoIntel's SQLite knowledge base read-only, so it can use code facts even when RepoIntel's
 server is stopped.
 
+## Verified vs. Experimental Status (2026-12-08)
+
+| Category | Scope | Latest Measured Result | Source / Command |
+|---|---|---|---|
+| **Backend unit suite** | Core indexing, graph, analyzers, reasoning, F2F ledger & goal ranking | **`232 passed`** (`test_f2f_event_ledger_and_ranking.py` + `test_ice_bridge_contract.py`: **`33 passed`**) | `pytest tests/unit -q` |
+| **OpenAPI bridge & stdio MCP** | RepoIntel <-> ICE contract + MCP tool discovery | **`30 passed`**, `RepoIntel=22 tools, ICE(compact)=9 tools` | `scripts/fast_check.ps1` |
+| **Live cross-service smoke** | `:8000` + `:8001` (600 concurrent reqs + 4 writes) | **`26/26` checks passed**, `0/600` errors, overall p95 **`1130.4 ms`** (`41.7 rps`), `FindingDetected` + ICE evidence writes OK | `scripts/integration_smoke.py` |
+| **Coding-agent MCP A/B** | RepoIntel MCP vs plain agent | **`-30%` tokens**, `12/12` correct | `benchmarks/agent_ab/results/summary_v192.md` |
+
+**Opt-in / Experimental & Not Yet Proven:**
+- **`REPOINTEL_EVENT_LEDGER`** (pipeline emission to SQLite event ledger) defaults to `"0"` in production runs while keeping `GET /api/v1/events`, `GET /api/v1/events/head`, and `GET /api/v1/findings/{repo_id}/ranked` active and contract-tested.
+- Live multi-week usefulness of goal-ranked finding prioritization in day-to-day coding workflows is not yet benchmarked beyond unit, contract, and live smoke verification.
+
 ## Project layout
 
 ```
