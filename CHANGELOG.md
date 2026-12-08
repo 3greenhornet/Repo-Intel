@@ -2,6 +2,12 @@
 
 All notable changes and architectural versions are documented here.
 
+## [1.12.2] — F2F Event Feed & Goal-Ranked Findings + ICE Write Timeout (Local, 2026-12-08)
+
+- **ICE write timeout (`app/core/bridge/ice_client.py`)**: Raised per-request timeout on `POST /cases` (in `resolve_case_id`) and `POST /cases/{cid}/evidence` (in `_send_evidence`) to `max(self.timeout, 20.0)` so cold/LLM-assisted case creation and evidence ingestion do not trip the 8s default and queue offline.
+- **Versioned integration event feed (`app/core/bridge/event_ledger.py`, `app/core/knowledge/knowledge_service.py`, `app/main.py`)**: Added cursor-paged `integration_events` ledger (`GET /api/v1/events`, `GET /api/v1/events/head`), cached DDL ensure per DB path under a thread lock, and gated automatic indexing ledger writes (`IndexCompleted`, `RepositoryFilesChanged`, `SymbolGraphChanged`, `FindingDetected`, `IndexIncremental`) behind opt-in **`REPOINTEL_EVENT_LEDGER`** (default `"0"`).
+- **ICE-goal-weighted finding ranking (`app/core/bridge/goal_ranked_findings.py`, `app/main.py`)**: Added `GET /api/v1/findings/{repo_id}/ranked` synthesized with `1.12.1` deduplication, triage (`_apply_triage` / `_attach_db_triage`), and `FIX-050` tier annotations (`low_priority` weight ×0.5). Fixed three bugs during synthesis: filter `"offline_fallback"` goals so offline degradation honestly reports `goals_available: false` and `ranked_by: "severity_only"`, apply the verbatim file-path bonus even when token overlap is `0.0`, and sort tie-break relevance descending.
+
 ## [1.12.1] — Findings you can act on - 2026-12-07
 
 - **FIX-050: a short list first, the rest one click away.** Indexing ICE-improved gave 4,000+

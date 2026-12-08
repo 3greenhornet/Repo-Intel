@@ -219,6 +219,31 @@ class Phase1Pipeline:
                 )
                 self.db.conn.commit()
 
+                # F2F contract v1: versioned pull ledger (opt-in via REPOINTEL_EVENT_LEDGER=1)
+                try:
+                    from app.core.bridge.event_ledger import ledger_enabled, record_event
+
+                    if ledger_enabled():
+                        _ledger_db = self.db.db_path
+                        record_event(
+                            _ledger_db, "IndexCompleted", repo_id=snapshot.repo_id,
+                            details={"files_count": len(snapshot.files),
+                                     "findings_count": len(findings),
+                                     "graph": graph_stats},
+                        )
+                        record_event(
+                            _ledger_db, "RepositoryFilesChanged", repo_id=snapshot.repo_id,
+                            details={"files_count": len(snapshot.files),
+                                     "findings_count": len(findings)},
+                        )
+                        record_event(
+                            _ledger_db, "SymbolGraphChanged", repo_id=snapshot.repo_id,
+                            details={"nodes": (graph_stats or {}).get("nodes"),
+                                     "edges": (graph_stats or {}).get("edges")},
+                        )
+                except Exception as exc:
+                    logger.debug("event ledger record failed: %s", exc)
+
                 # Event hook: Auto-notify ICE of critical findings if autonomy dial >= 6 or AUTO_INGEST_TO_ICE=1
                 if int(os.environ.get("AUTONOMY_LEVEL", "0")) >= 6 or os.environ.get("AUTO_INGEST_TO_ICE", "0") in ("1", "true", "True"):
                     try:
@@ -239,14 +264,27 @@ class Phase1Pipeline:
                             finding_dict.setdefault("repo_id", snapshot.repo_id)
                             ice_client.sync_ingest_finding(
                                 finding=finding_dict, case_id=None, repo_id=snapshot.repo_id)
+                            _ev_details = {"message": getattr(cf, "message", ""), "rule_id": getattr(cf, "rule_id", "")}
                             ice_client.sync_emit_repointel_event(
                                 event_type="FindingDetected",
                                 repo_id=snapshot.repo_id,
                                 file_path=getattr(cf, "file_path", None),
                                 finding_id=getattr(cf, "id", None) or getattr(cf, "rule_id", None),
                                 severity=getattr(cf, "severity", "CRITICAL").upper(),
-                                details={"message": getattr(cf, "message", ""), "rule_id": getattr(cf, "rule_id", "")},
+                                details=_ev_details,
                             )
+                            try:
+                                from app.core.bridge.event_ledger import ledger_enabled as _le, record_event as _re
+                                if _le():
+                                    _re(
+                                        self.db.db_path, "FindingDetected", repo_id=snapshot.repo_id,
+                                        file_path=getattr(cf, "file_path", None),
+                                        finding_id=getattr(cf, "id", None) or getattr(cf, "rule_id", None),
+                                        severity=getattr(cf, "severity", "CRITICAL").upper(),
+                                        details=_ev_details,
+                                    )
+                            except Exception:
+                                pass
                         ice_client.sync_emit_repointel_event(
                             event_type="RepositoryFilesChanged",
                             repo_id=snapshot.repo_id,
@@ -316,6 +354,16 @@ class Phase1Pipeline:
             if candidate_path.exists() and not (candidate_path / ".git").exists():
                 delta = self._filesystem_delta(repo_id, candidate_path, last_commit)
         delta = self._filter_delta(repo_id, delta)
+        try:
+            from app.core.bridge.event_ledger import ledger_enabled, record_event
+            if ledger_enabled():
+                record_event(
+                    self.db.db_path, "IndexIncremental", repo_id=repo_id,
+                    details={"changes": int(delta.total_changes),
+                             "last_commit": last_commit},
+                )
+        except Exception as exc:
+            logger.debug("event ledger incremental record failed: %s", exc)
         if delta.total_changes == 0:
             return {"repo_id": repo_id, "changes": 0, "status": "up-to-date"}
         self._apply_delta(repo_id, delta)

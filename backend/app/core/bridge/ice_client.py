@@ -434,7 +434,7 @@ class IceClient:
                     f"{' for repository ' + repo_id if repo_id else ''}."
                 ),
                 "case_type": _DEFAULT_CASE_TYPE,
-            })
+            }, timeout=max(self.timeout, 20.0))
             if status in (200, 201) and isinstance(body, dict) and body.get("case_id"):
                 self._case_cache[title] = body["case_id"]
                 self._case_miss_until.pop(title, None)
@@ -803,7 +803,12 @@ class IceClient:
         cid = self.resolve_case_id(case_id, create=True, repo_id=repo_id)
         if not cid:
             return "retry", {}
-        status, resp = self._request("POST", f"/cases/{cid}/evidence", json_body=body)
+        status, resp = self._request(
+            "POST",
+            f"/cases/{cid}/evidence",
+            json_body=body,
+            timeout=max(self.timeout, 20.0),
+        )
         if status in (200, 201) and isinstance(resp, dict):
             return "sent", {**resp, "status": "ingested", "case_id": cid}
         if status is None or status >= 500 or status == 429:

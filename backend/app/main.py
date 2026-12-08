@@ -651,6 +651,50 @@ def findings(repo_id: str, severity: str | None = None,
     return {"findings": rows, "total": len(rows), "tiers": counts}
 
 
+@app.get("/api/v1/events")
+def integration_events(repo_id: str | None = None, since: int = 0, limit: int = 100):
+    """F2F contract v1: versioned pull integration event feed (cursor-based)."""
+    from app.core.bridge.event_ledger import read_events
+    phase1, _ = get_pipelines()
+    return read_events(phase1.db.db_path, repo_id=repo_id, since=since, limit=limit)
+
+
+@app.get("/api/v1/events/head")
+def integration_events_head(repo_id: str | None = None):
+    """Current head seq of the integration event feed (resume cursor)."""
+    from app.core.bridge.event_ledger import latest_seq
+    phase1, _ = get_pipelines()
+    return {"repo_id": repo_id, "latest_seq": latest_seq(phase1.db.db_path, repo_id)}
+
+
+@app.get("/api/v1/findings/{repo_id}/ranked")
+def findings_ranked_by_goals(
+    repo_id: str,
+    case_id: str | None = None,
+    limit: int = 50,
+    include_dismissed: bool = False,
+):
+    """F2F: findings deduped, triage- & tier-annotated, and ranked against active ICE goals."""
+    from app.core.bridge.goal_ranked_findings import sync_rank_for_case
+    from app.core.bridge.ice_client import get_ice_client
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    raw = [_normalize_finding(r) for r in phase1.db.get_findings(repo_id, limit=5000)]
+    prepared = _annotate_tiers(
+        phase1, repo_id,
+        _apply_triage(phase1, repo_id, _dedupe_findings(raw), include_dismissed=include_dismissed),
+    )
+    try:
+        ice_client = get_ice_client()
+    except Exception:
+        ice_client = None
+    return sync_rank_for_case(
+        phase1.db, ice_client, repo_id, case_id,
+        limit=limit, prepared_findings=prepared,
+    )
+
+
 class RepoPatternsRequest(BaseModel):
     include_patterns: list[str] | None = Field(None, max_length=200)
     exclude_patterns: list[str] | None = Field(None, max_length=200)
