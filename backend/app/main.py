@@ -610,6 +610,46 @@ def findings(repo_id: str, severity: str | None = None,
     return {"findings": rows, "total": len(rows)}
 
 
+@app.get("/api/v1/events")
+def integration_events(repo_id: str | None = None, since: int = 0, limit: int = 100):
+    """F2F contract v1: the versioned integration event feed (pull).
+
+    Cursor-based: events with seq > since, ascending, capped (max 200).
+    Returns next_cursor for clean paging; a friend that fell behind
+    replays deterministically. Push (webhook) stays the fast path; this
+    is the replayable record the contract was missing."""
+    from app.core.bridge.event_ledger import read_events
+    phase1, _ = get_pipelines()
+    return read_events(phase1.db.db_path, repo_id=repo_id, since=since, limit=limit)
+
+
+@app.get("/api/v1/events/head")
+def integration_events_head(repo_id: str | None = None):
+    """The current head seq of the event feed (resume cursor)."""
+    from app.core.bridge.event_ledger import latest_seq
+    phase1, _ = get_pipelines()
+    return {"repo_id": repo_id, "latest_seq": latest_seq(phase1.db.db_path, repo_id)}
+
+
+@app.get("/api/v1/findings/{repo_id}/ranked")
+def findings_ranked_by_goals(repo_id: str, case_id: str | None = None, limit: int = 50):
+    """F2F: findings re-ranked against the ICE case's ACTIVE goals.
+
+    score = 0.55 x goal_relevance + 0.30 x severity + 0.15 x triage_open;
+    every row carries which goal matched (auditable provenance). Degrades
+    to severity order (ranked_by=severity_only) when ICE is unreachable."""
+    from app.core.bridge.goal_ranked_findings import sync_rank_for_case
+    from app.core.bridge.ice_client import get_ice_client
+    phase1, _ = get_pipelines()
+    if phase1.db.get_repository(repo_id) is None:
+        raise HTTPException(status_code=404, detail="Repository not found")
+    try:
+        ice_client = get_ice_client()
+    except Exception:
+        ice_client = None
+    return sync_rank_for_case(phase1.db, ice_client, repo_id, case_id, limit=limit)
+
+
 class TriageRequest(BaseModel):
     fingerprint: str = Field(..., min_length=1, max_length=1000)
     status: str = Field(..., pattern="^(dismissed|accepted_risk|open)$")
