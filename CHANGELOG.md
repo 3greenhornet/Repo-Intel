@@ -2,6 +2,28 @@
 
 All notable changes and architectural versions are documented here.
 
+## [Unreleased] — merge of the local f2f line into main (2026-12-09)
+
+Merged `f2f/versioned-feed-and-goal-ranking` (9b98617, the pre-synthesis
+local implementation of this same feature) into main at e18647c. The
+GitHub synthesis (4fa2610 + e18647c) was taken wholesale where the two
+implementations overlapped (event ledger, goal-ranked findings, knowledge
+service wiring, duplicate /api/v1/events routes from the local line
+removed). The local line survives on `archive/local-f2f` for provenance.
+
+One design delta kept deliberately as-is, on record: the local line
+recorded pipeline events UNCONDITIONALLY ("the feed is the replayable
+record; the push stays autonomy-gated"); main gates recording behind
+`REPOINTEL_EVENT_LEDGER` (default off, tested). The merge respects main's
+tested choice; the standing recommendation (CI-4, two-way teaching) is
+default-on recording — the cost is a few local SQLite inserts per index
+run — with the autonomy-gated push unchanged. Until then, deployments that
+want a feed must set `REPOINTEL_EVENT_LEDGER=1` explicitly (the dogfood
+stack does).
+
+Backend suite after the merge: 229 unit passed + 3 skipped;
+integration/e2e remain live-server-gated (dogfood realm).
+
 ## [1.12.2] — F2F Event Feed & Goal-Ranked Findings + ICE Write Timeout (Local, 2026-12-08)
 
 - **ICE write timeout (`app/core/bridge/ice_client.py`)**: Raised per-request timeout on `POST /cases` (in `resolve_case_id`) and `POST /cases/{cid}/evidence` (in `_send_evidence`) to `max(self.timeout, 20.0)` so cold/LLM-assisted case creation and evidence ingestion do not trip the 8s default and queue offline.
