@@ -28,7 +28,6 @@ from app.core.analysis.sonarqube_runner import run_sonarqube
 from app.core.ingestion.file_walker import read_file_content, walk_repository
 from app.core.ingestion.ingestion_service import IngestionComponent
 from app.core.knowledge.graph_builder import get_graph_store
-from app.core.storage.sqlite_graph_store import SQLiteGraphStore
 from app.core.knowledge.vector_indexer import (
     VectorIndexer, chunk_file, chunk_finding, chunk_issue,
 )

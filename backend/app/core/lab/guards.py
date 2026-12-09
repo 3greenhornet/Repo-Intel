@@ -83,7 +83,7 @@ def _real_statements(fn: ast.AST) -> int:
 def check_python(path: str, before: str | None, after: str) -> list[dict]:
     issues: list[dict] = []
     try:
-        new_tree = ast.parse(after)
+        ast.parse(after)
     except SyntaxError as exc:
         return [{"guard": "syntax", "blocking": True, "file": path,
                  "detail": f"SyntaxError line {exc.lineno}: {exc.msg}"}]

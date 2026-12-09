@@ -48,13 +48,13 @@ def check_dependencies() -> dict[str, bool]:
 
     # 2026 performance packages
     try:
-        import ast_grep_py  # type: ignore
+        import ast_grep_py  # type: ignore  # noqa: F401
         print(f"  ✓ {'ast_grep_py':22} INSTALLED (Rust-powered sub-15ms CST engine)")
     except ImportError:
         print(f"  ℹ {'ast_grep_py':22} OPTIONAL (Using native Python AST walker)")
 
     try:
-        import flashrank  # type: ignore
+        import flashrank  # type: ignore  # noqa: F401
         print(f"  ✓ {'flashrank':22} INSTALLED (CPU sub-30ms ONNX reranker)")
     except ImportError:
         print(f"  ℹ {'flashrank':22} OPTIONAL (Using CrossEncoder fallback)")
@@ -91,7 +91,7 @@ def check_task1_sqlite_graph() -> bool:
 def check_task2_ast_merkle() -> bool:
     print("\n[3/6] Verifying Task 2: AST Merkle Tree Structural Fingerprinting...")
     try:
-        from app.core.ingestion.incremental import compute_ast_structural_hash, extract_ast_subtrees
+        from app.core.ingestion.incremental import extract_ast_subtrees
 
         code1 = "def authenticate(token):\n    # First comment\n    if not token:\n        return False\n    return True\n"
         code2 = "def authenticate(token):\n    '''Different docstring with other formatting.'''\n    # Completely changed comments\n    if not token:\n        return False\n    return True\n"
@@ -214,7 +214,7 @@ def check_xai_and_ice() -> bool:
         f = Finding(id="test1", tool="repointel", rule_id="sec/sqli", message="SQL Injection", severity="critical", finding_type="vulnerability", file_path="auth.py", line_start=10, line_end=12)
         ice_ev = finding_to_ice_evidence(f)
         if ice_ev["evidence_type"] == "TOOL_RESULT" and "[CRITICAL]" in ice_ev["content"]:
-            print(f"  ✓ ICE Bridge Adapter   : Verified (Exported Finding -> ICE Evidence payload)")
+            print("  ✓ ICE Bridge Adapter   : Verified (Exported Finding -> ICE Evidence payload)")
             return True
         return False
     except Exception as exc:
@@ -229,7 +229,7 @@ def check_task5_and_6() -> bool:
     from app.core.reasoning.llm_client import LLMClient
 
     # Task 5 check
-    settings = get_settings()
+    get_settings()
     client = LLMClient()
     provider = client._get_provider()
     chain = getattr(provider, "chain", [])
@@ -321,7 +321,7 @@ def check_task9_intent_checker() -> bool:
                 print(f"  ✓ Intent Checker       : Caught forbidden dependency: {findings[0].message[:50]}...")
                 return True
             else:
-                print(f"  ✗ Intent Checker       : Failed to detect forbidden dependency violation")
+                print("  ✗ Intent Checker       : Failed to detect forbidden dependency violation")
                 return False
     except Exception as exc:
         print(f"  ✗ Task 9 Failed: {exc}")
@@ -378,7 +378,7 @@ def main():
     print("  RepoIntel AI — 2026 Architectural Standards Verification")
     print("=" * 70)
 
-    deps = check_dependencies()
+    check_dependencies()
     t1 = check_task1_sqlite_graph()
     t2 = check_task2_ast_merkle()
     t3 = check_task3_sast_orchestrator()

@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -64,7 +63,7 @@ def main():
 
     print(f"✓ Active Repository: {repo_id}")
     print(f"✓ Total Findings Indexed: {len(findings)}")
-    print(f"✓ Target Finding Selected for Event Stream:")
+    print("✓ Target Finding Selected for Event Stream:")
     print(f"   • Rule ID:   {target_finding.get('rule_id')}")
     print(f"   • Severity:  {target_finding.get('severity', '').upper()}")
     print(f"   • Location:  {target_finding.get('file_path')}:{target_finding.get('line_start')}")
@@ -78,7 +77,7 @@ def main():
     ice_client = get_ice_client()
 
     print(f"✓ Target ICE Case ID: {case_id}")
-    print(f"✓ Emitting finding to ICE Evidence Graph...")
+    print("✓ Emitting finding to ICE Evidence Graph...")
     ingest_result = ice_client.sync_ingest_finding(target_finding, case_id=case_id)
     print(f"✓ ICE Ingestion Result: {json.dumps(ingest_result, indent=2)}")
 
@@ -91,7 +90,7 @@ def main():
         clarity_level=3,
         case_id=case_id,
     )
-    print(f"✓ ICE Maturity Assessment:")
+    print("✓ ICE Maturity Assessment:")
     print(f"   • Code Maturity:    {advise_res.get('code_maturity', '').upper()}")
     print(f"   • Status Diagnosis: {advise_res.get('status_diagnosis')}")
     print(f"   • Candidate Symbols Matched: {advise_res.get('candidate_symbols')}")

@@ -14,7 +14,7 @@ from typing import Any
 
 import networkx as nx
 
-from app.core.storage.sqlite_graph_store import CodeGraphStore, SQLiteGraphStore
+from app.core.storage.sqlite_graph_store import SQLiteGraphStore
 from app.models.code import CodeIntelligence
 from app.models.evidence import GraphIntent
 from app.models.finding import Finding

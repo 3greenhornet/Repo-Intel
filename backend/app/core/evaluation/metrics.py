@@ -78,7 +78,7 @@ def groundedness_score(
         return 0.0
 
     # 1. RAGAS / EttinX NLI entailment evaluation
-    if nli_scorer is not None:
+    if nli_scorer is not None and hasattr(nli_scorer, "predict"):
         try:
             sentences = [s.strip() for s in answer.split(". ") if len(s.strip()) > 15]
             if not sentences:
@@ -86,12 +86,8 @@ def groundedness_score(
             evidence_blob = " ".join(evidence_texts)[:1024]
             entailed = 0
             for sent in sentences[:5]:
-                # If NLI scorer has predict or score_pair
-                if hasattr(nli_scorer, "predict"):
-                    res = nli_scorer.predict(evidence_blob, sent)
-                    if res in ("entailment", "support"):
-                        entailed += 1
-                elif hasattr(nli_scorer, "_model") and nli_scorer._model:
+                res = nli_scorer.predict(evidence_blob, sent)
+                if res in ("entailment", "support"):
                     entailed += 1
             if sentences:
                 return min(1.0, (entailed / len(sentences[:5])))

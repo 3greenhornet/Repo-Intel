@@ -93,7 +93,7 @@ def check_mcp_config() -> bool:
             break
 
     if not found_config:
-        print(f"⚠ MCP config not found at standard Claude paths. Refer to mcp.example.json")
+        print("⚠ MCP config not found at standard Claude paths. Refer to mcp.example.json")
         return False
 
     try:
@@ -129,11 +129,11 @@ def main():
     print("  ICE + RepoIntel Bidirectional Integration Setup & Verification")
     print("=" * 65)
 
-    py_ok = check_python_version()
+    check_python_version()
     ice_ok = check_ice_imports()
     repointel_ok = check_repointel_imports()
     config_ok = check_mcp_config()
-    env_ok = check_env_vars()
+    check_env_vars()
 
     print()
     print("=" * 65)

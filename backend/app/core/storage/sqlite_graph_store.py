@@ -10,7 +10,6 @@ using SQLite WITH RECURSIVE Common Table Expressions (CTEs) with cycle preventio
 """
 from __future__ import annotations
 
-import json
 import sqlite3
 import threading
 from pathlib import Path
@@ -588,7 +587,7 @@ class SQLiteGraphStore:
                 of = other[len(sym_prefix):].split("::", 1)[0] if other.startswith(sym_prefix) else "?"
                 if of == path:
                     continue  # nested symbol of this same file (not CONTAINS-linked): not "outside"
-                out = outside.setdefault(of, {"id": of, "name": of, "kind": "outside", "file": of})
+                outside.setdefault(of, {"id": of, "name": of, "kind": "outside", "file": of})
                 d = "callee" if s in ids else "caller"
                 nodes[inside]["callees_outside" if d == "callee" else "callers_outside"] += 1
                 k = (inside, of, d)

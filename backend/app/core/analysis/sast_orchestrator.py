@@ -19,7 +19,6 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
 
 from app.core.analysis.builtin_analyzer import BuiltinAnalyzer
 from app.core.ingestion.file_walker import read_file_content
