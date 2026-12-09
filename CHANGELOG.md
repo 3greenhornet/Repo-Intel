@@ -24,6 +24,13 @@ stack does).
 Backend suite after the merge: 229 unit passed + 3 skipped;
 integration/e2e remain live-server-gated (dogfood realm).
 
+ICE side (merged the same day, ICE `3ebbb59` + merge review): ICE's new readers of
+this feed and of `/findings/{repo_id}/ranked` are switched off until tested
+(`ICE_EXPERIMENTAL`: `autopilot.consume_feed`, `consult.ranked_findings`). When on,
+ICE now passes its own `case_id` to the ranked endpoint (it passed none, so the
+ranking used the default case's goals) and reads the feed off its event loop.
+Enabling the pair needs `REPOINTEL_EVENT_LEDGER=1` here as well.
+
 ## [1.12.2] — F2F Event Feed & Goal-Ranked Findings + ICE Write Timeout (Local, 2026-12-08)
 
 - **ICE write timeout (`app/core/bridge/ice_client.py`)**: Raised per-request timeout on `POST /cases` (in `resolve_case_id`) and `POST /cases/{cid}/evidence` (in `_send_evidence`) to `max(self.timeout, 20.0)` so cold/LLM-assisted case creation and evidence ingestion do not trip the 8s default and queue offline.
