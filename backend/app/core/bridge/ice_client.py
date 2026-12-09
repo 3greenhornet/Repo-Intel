@@ -77,6 +77,7 @@ _PROXY_TIMEOUT = float(os.environ.get("ICE_PROXY_TIMEOUT", "20.0"))
 _ID = r"[A-Za-z0-9_-]+"
 _PROXY_GET = [re.compile(p) for p in (
     r"/health", r"/health/ready", r"/autopilot", r"/cases", r"/mechanisms", r"/discovery/fields",
+    r"/controls",
     rf"/cases/{_ID}",
     rf"/cases/{_ID}/(summary|evidence|claims|hypotheses|contradictions|gaps|state|suggestions|metrics"
     r"|actions|decisions|events|timeline|ach|briefing|goals|intent-profile|plan|trace|llm-usage"
@@ -91,6 +92,9 @@ _PROXY_GET = [re.compile(p) for p in (
 _PROXY_POST = [re.compile(p) for p in (
     r"/autopilot/(step|pause|resume|run)",
     r"/autonomy",
+    r"/controls",
+    r"/controls/note",
+    rf"/cases/{_ID}/observer/run",
     rf"/actions/{_ID}/(approve|reject|execute)",
     rf"/contradictions/{_ID}/resolve", rf"/gaps/{_ID}/resolve", rf"/predictions/{_ID}/resolve",
     rf"/proposed-edges/{_ID}/(accept|reject)",

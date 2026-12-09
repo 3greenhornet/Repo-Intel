@@ -292,7 +292,7 @@ function route(name, render) { routes[name] = render; }
 // Old links keep working: Architecture became the Map, "ICE link" became Connections.
 const ROUTE_ALIASES = { architecture: "map", ice: "connections" };
 // Pages that make sense before any repository is indexed.
-const NO_REPO_ROUTES = ["repositories", "connections", "activity", "cases", "case", "glossary", "discovery", "goals"];
+const NO_REPO_ROUTES = ["repositories", "connections", "activity", "cases", "case", "glossary", "discovery", "goals", "controls"];
 function currentRoute() {
   const h = location.hash.replace(/^#\/?/, "");
   let [name, query] = h.split("?");

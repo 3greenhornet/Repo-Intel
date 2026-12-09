@@ -1699,6 +1699,30 @@ async def _ice_proxy(client, method: str, ice_path: str, params: dict, body):
     return JSONResponse(status_code=status, content=data)
 
 
+@app.get("/api/v1/controls/repointel")
+async def get_repointel_controls():
+    """Return live RepoIntel runtime toggles (for the Controls & Guide workbench)."""
+    from app.core.bridge.event_ledger import ledger_enabled
+    return {
+        "REPOINTEL_EVENT_LEDGER": ledger_enabled(),
+    }
+
+
+@app.post("/api/v1/controls/repointel")
+async def set_repointel_controls(request: Request, user: dict = Depends(require_auth)):
+    """Toggle RepoIntel runtime flags live in this process."""
+    try:
+        body = await request.json() if (await request.body()) else {}
+    except ValueError:
+        raise HTTPException(400, "Body must be JSON")
+    if isinstance(body, dict) and "REPOINTEL_EVENT_LEDGER" in body:
+        os.environ["REPOINTEL_EVENT_LEDGER"] = "1" if body["REPOINTEL_EVENT_LEDGER"] else "0"
+    from app.core.bridge.event_ledger import ledger_enabled
+    return {
+        "REPOINTEL_EVENT_LEDGER": ledger_enabled(),
+    }
+
+
 @app.get("/api/v1/impact/{repo_id}")
 def impact(repo_id: str, symbol: str):
     """Impact analysis for a symbol (§7.3 impact query)."""
