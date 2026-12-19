@@ -1,0 +1,68 @@
+# ==============================================================================
+# .repomixignore for repointel-ai-2/backend (Core Architecture & Interview Mode)
+# ==============================================================================
+# Keeps: requirements/tech stack (requirements.txt), FastAPI entrypoint, hybrid
+# retrieval & search, AST/tree-sitter/call-graph indexer, findings/auditor,
+# ICE bridge & event ledger, MCP tools, and Aider/Lab engine.
+# Excludes: docs, markdown, tests, static dashboard UI, data, caches, binaries.
+#
+# RUN COMMANDS (run directly inside repointel-ai-2\backend):
+#   cd C:\claude.env\intel-ice-workspace\repointel-ai-2\backend
+#   repomix . --output ..\..\repointel-core.xml
+#
+# Optional ultra-compact (signatures/structure only, ~70% fewer tokens):
+#   repomix . --compress --output ..\..\repointel-core.xml
+# ==============================================================================
+
+# Secrets & environment files (never pack API keys)
+.env
+.env.*
+*.pem
+*.key
+
+.venv/
+**/.venv/
+.git/
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+**/__pycache__/
+*.egg-info/
+*.pyc
+*.pyo
+
+# Docs & markdown
+docs/
+**/docs/
+**/*.md
+**/*.txt
+!requirements*.txt
+
+# Tests, benchmarks, scripts, data
+tests/
+**/tests/
+scripts/
+**/scripts/
+data/
+**/data/
+logs/
+**/logs/
+
+# Static frontend dashboard HTML/CSS/JS (focus on core backend intelligence)
+app/static/
+.repomixignore
+
+# Databases, logs, snapshots, lockfiles, media
+.coverage
+*.db
+*.sqlite*
+*.json
+*.jsonl
+*.lock
+*.log
+*.png
+*.jpg
+*.svg
+*.woff2
+*.zip
+*.tar.gz

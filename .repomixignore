@@ -1,52 +1,75 @@
-# Repomix Ignore Patterns
+# ==============================================================================
+# .repomixignore for repointel-ai-2 (Core Architecture & Technical Interview Mode)
+# ==============================================================================
+# Keeps: requirements/tech stack, FastAPI entrypoint, hybrid retrieval & search,
+# AST/tree-sitter/call-graph indexer, findings/auditor, ICE bridge & event
+# ledger, MCP tools, and Aider/Lab engine.
+# Excludes: docs, markdown, tests, benchmarks, static UI JS/CSS, demo data, caches.
+#
+# RUN COMMANDS (PowerShell / CMD from anywhere):
+#   cd C:\claude.env\intel-ice-workspace\repointel-ai-2
+#   repomix backend config --output ..\repointel-core.xml
+#
+# Even smaller (core backend + requirements only):
+#   cd C:\claude.env\intel-ice-workspace\repointel-ai-2
+#   repomix backend/app backend/requirements*.txt pyproject.toml --output ..\repointel-core.xml
+# ==============================================================================
 
-# Repomix output bundles and snapshots (prevents recursive / redundant inclusion)
-*repomix*
-*-repomix.md
-*.repomix.md
-*.repomix.xml
-*.repomix.json
-repomix-output.*
-repointel-full-codebase.md
-icenov16-repomix.md
-repo intel's repomix-output.xml
-*.repomix*
-
-# Logs, databases and local state
-*.db
-*.db-*
-*.sqlite
-*.sqlite3
-data/
-*.log
-*.jsonl
-*.xml
-*.txt
-*.pkl
-outputs/**
-profiles/**
-baseline/baseline_events/**
-
-# Virtual environments
-.venv/
-venv/
-env/
-
-# Python cache & compiled files
-__pycache__/
-*.pyc
-*.py[cod]
-
-# Test & lint caches
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-
-# OS and version control
-.git/
-.vs/
-.DS_Store
-Thumbs.db
+# Secrets & environment files (never pack API keys)
 .env
 .env.*
-!.env.example
+*.pem
+*.key
+
+# Environments, caches, build artifacts
+.venv/
+**/.venv/
+.venv-aider/
+.git/
+.github/
+.pytest_cache/
+.ruff_cache/
+.vs/
+__pycache__/
+**/__pycache__/
+*.egg-info/
+*.pyc
+*.pyo
+
+# Docs & markdown (LLM generates explanations directly from code)
+docs/
+**/docs/
+**/*.md
+**/*.txt
+!backend/requirements*.txt
+!requirements*.txt
+
+# Tests, benchmarks, demo evidence, scripts, infra, data
+tests/
+**/tests/
+benchmarks/
+**/benchmarks/
+demo_evidence/
+scripts/
+infra/
+data/
+logs/
+**/logs/
+
+# Frontend / static dashboard assets (keep focus on backend architecture)
+frontend/
+backend/app/static/
+
+# Databases, logs, snapshots, lockfiles, media
+*.db
+*.sqlite*
+*.json
+*.jsonl
+*.lock
+*.log
+*.png
+*.jpg
+*.svg
+*.woff2
+*.zip
+*.tar.gz
